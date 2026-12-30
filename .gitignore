@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# PyInstaller build artifacts
+build/
+dist/
+*.egg-info/
+
+# Local runtime state & downloaded weights (never commit multi-GB models or user exports)
+models/*
+!models/.gitkeep
+outputs/*
+!outputs/.gitkeep
+settings.json
+*.part
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log

@@ -1,0 +1,74 @@
+name: CI & Windows Build
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: Pipeline & API Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest httpx
+
+      - name: Run pytest suite
+        run: python -m pytest -v
+
+  build-windows:
+    name: Build Windows 11 x64 (.exe)
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Windows AMD DirectML + PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-windows-amd.txt pyinstaller pytest httpx
+
+      - name: Smoke-test pipeline on Windows
+        run: python -m pytest -v
+
+      - name: Build Light3D bundle via PyInstaller
+        run: pyinstaller --noconfirm --clean light3d.spec
+
+      - name: Package portable ZIP
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "dist\Light3D\*" -DestinationPath "Light3D-windows-x64.zip" -Force
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Light3D-windows-x64
+          path: Light3D-windows-x64.zip
+          retention-days: 30
+
+      - name: Attach release asset on version tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: Light3D-windows-x64.zip
+          generate_release_notes: true

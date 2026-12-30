@@ -1,0 +1,393 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Light3D — Lightweight Local Image-to-3D Studio</title>
+  <meta name="description" content="Open-source lightweight desktop application that turns 2D images into game-ready 3D assets locally on low-VRAM hardware." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'%3E%3Cpath d='M12 2.2L20.8 7.2V16.8L12 21.8L3.2 16.8V7.2L12 2.2Z' fill='%23171a1e' stroke='%23e8ecf1' stroke-width='1.8' stroke-linejoin='round'/%3E%3Ccircle cx='12' cy='12' r='3' fill='%23e08b3e'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/styles.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/vendor/three/three.module.js",
+        "three/addons/": "/vendor/three/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div class="studio-shell">
+    <!-- Top Studio Header -->
+    <header class="topbar" id="topbar">
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M12 2.2L20.8 7.2V16.8L12 21.8L3.2 16.8V7.2L12 2.2Z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round" />
+          <path d="M12 2.2V12M12 12L20.8 7.2M12 12L3.2 7.2M12 12V21.8" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" opacity="0.55" />
+          <circle cx="12" cy="12" r="2.1" fill="#e08b3e" />
+        </svg>
+        <div class="brand-text">
+          <span class="brand-name">Light3D</span>
+          <span class="brand-tag">Local Studio</span>
+        </div>
+      </div>
+
+      <div class="topbar-center">
+        <input id="assetNameInput" class="asset-name-input" type="text" value="Untitled Asset" maxlength="48" aria-label="Asset name" spellcheck="false" />
+        <span class="divider-dot">·</span>
+        <span id="activeEngineLabel" class="topbar-meta mono">Instant Sculpt 3D</span>
+      </div>
+
+      <div class="topbar-right">
+        <button id="hardwareBtn" class="telemetry-btn" type="button" title="View hardware profile &amp; memory optimizations">
+          <span class="status-dot" id="hwStatusDot"></span>
+          <span id="ramTelemetry" class="mono">RAM — / — GB</span>
+          <span class="sep">|</span>
+          <span id="providerTelemetry" class="mono">CPU</span>
+        </button>
+
+        <button id="modelsBtn" class="icon-text-btn" type="button">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+            <path d="M10 2.5L17 6.5V13.5L10 17.5L3 13.5V6.5L10 2.5Z" stroke-linejoin="round"/>
+            <path d="M10 10V17.5M10 10L17 6.5M10 10L3 6.5" stroke-linejoin="round"/>
+          </svg>
+          <span>Models</span>
+        </button>
+
+        <button id="toggleRightPanelBtn" class="icon-btn active" type="button" title="Toggle Assets &amp; Export panel" aria-label="Toggle Assets panel">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+            <rect x="2.5" y="3.5" width="15" height="13" rx="1.8"/>
+            <path d="M12.5 3.5V16.5"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main 3-Pane Studio Workspace -->
+    <main class="workspace">
+      <!-- Left Inspector Rail -->
+      <aside class="inspector" aria-label="Generation controls">
+        <div class="inspector-scroll">
+          <!-- 1. Input Image -->
+          <section class="panel-section">
+            <div class="section-head">
+              <h2>1 · Input Image</h2>
+              <div class="segmented mini" id="previewToggle">
+                <button type="button" data-preview="original" class="active">Source</button>
+                <button type="button" data-preview="cutout">Cutout</button>
+              </div>
+            </div>
+
+            <div class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="Upload 2D image">
+              <input id="fileInput" type="file" accept="image/png,image/jpeg,image/webp" hidden />
+              <div id="dropEmpty" class="drop-empty">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                  <path d="M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5" stroke-linecap="round" stroke-linejoin="round"/>
+                  <path d="M4 15v3a2 2 0 002 2h12a2 2 0 002-2v-3" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+                <span class="drop-title">Drop an image or click to browse</span>
+                <span class="drop-sub">PNG, JPG, WebP · processed 100% locally</span>
+              </div>
+              <img id="previewImg" class="preview-img hidden" alt="Selected input preview" />
+              <button id="clearImgBtn" class="preview-clear hidden" type="button" title="Replace image">Change</button>
+            </div>
+
+            <div class="sample-strip" id="sampleStrip" aria-label="Built-in sample images"></div>
+
+            <div class="field-row">
+              <label for="bgModeSelect">Background</label>
+              <select id="bgModeSelect" class="control-select">
+                <option value="auto">Auto (Smart / ONNX)</option>
+                <option value="smart_cutout">Smart Cutout (0 MB)</option>
+                <option value="u2netp">U²-Netp ONNX (4.7 MB)</option>
+                <option value="alpha_only">Embedded Alpha</option>
+                <option value="none">Keep Full Frame</option>
+              </select>
+            </div>
+
+            <div class="field-slider">
+              <div class="slider-head">
+                <label for="fgFillSlider">Subject framing</label>
+                <span id="fgFillVal" class="mono">84%</span>
+              </div>
+              <input id="fgFillSlider" type="range" min="60" max="94" step="1" value="84" />
+            </div>
+          </section>
+
+          <!-- 2. Reconstruction Engine -->
+          <section class="panel-section">
+            <div class="section-head">
+              <h2>2 · Reconstruction</h2>
+              <button id="openModelsInline" class="text-link" type="button">Manage models</button>
+            </div>
+
+            <div class="engine-list" id="engineList"></div>
+
+            <div class="preset-block">
+              <span class="mini-label">Memory Profile</span>
+              <div class="segmented" id="presetGroup">
+                <button type="button" data-preset="low_mem" class="active">4GB Safe</button>
+                <button type="button" data-preset="balanced">Balanced</button>
+                <button type="button" data-preset="high">High Detail</button>
+              </div>
+            </div>
+
+            <!-- Sculpt / Depth contextual controls -->
+            <div id="sculptControls" class="contextual-controls">
+              <div class="field-row">
+                <label for="reliefModeSelect">Geometry style</label>
+                <select id="reliefModeSelect" class="control-select">
+                  <option value="symmetric">Symmetric 3D Volume</option>
+                  <option value="relief">Sculpted Front Relief</option>
+                  <option value="extrude">Beveled Extrude</option>
+                </select>
+              </div>
+
+              <div class="field-slider">
+                <div class="slider-head">
+                  <label for="depthStrengthSlider">Depth / thickness</label>
+                  <span id="depthStrengthVal" class="mono">0.38</span>
+                </div>
+                <input id="depthStrengthSlider" type="range" min="0.14" max="0.72" step="0.02" value="0.38" />
+              </div>
+
+              <div class="field-slider">
+                <div class="slider-head">
+                  <label for="detailStrengthSlider">Surface emboss detail</label>
+                  <span id="detailStrengthVal" class="mono">0.34</span>
+                </div>
+                <input id="detailStrengthSlider" type="range" min="0.00" max="0.90" step="0.02" value="0.34" />
+              </div>
+            </div>
+
+            <!-- TripoSR contextual controls -->
+            <div id="triposrControls" class="contextual-controls hidden">
+              <div class="field-slider">
+                <div class="slider-head">
+                  <label for="mcThresholdSlider">Iso-surface threshold</label>
+                  <span id="mcThresholdVal" class="mono">25.0</span>
+                </div>
+                <input id="mcThresholdSlider" type="range" min="5" max="45" step="1" value="25" />
+              </div>
+              <div class="field-row">
+                <label for="seedInput">Seed</label>
+                <div class="inline-num">
+                  <input id="seedInput" type="number" value="42" min="0" max="999999" class="control-input mono" />
+                  <button id="randSeedBtn" class="mini-btn" type="button" title="Random seed">Rand</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="field-slider">
+              <div class="slider-head">
+                <label for="gridResSlider">Voxel / grid resolution</label>
+                <span id="gridResVal" class="mono">128</span>
+              </div>
+              <input id="gridResSlider" type="range" min="64" max="256" step="16" value="128" />
+            </div>
+          </section>
+
+          <!-- 3. Game-Ready Optimization -->
+          <section class="panel-section">
+            <div class="section-head">
+              <h2>3 · Game-Ready Output</h2>
+            </div>
+
+            <div class="field-slider">
+              <div class="slider-head">
+                <label for="targetTrisSlider">Triangle budget</label>
+                <span id="targetTrisVal" class="mono">8,000</span>
+              </div>
+              <input id="targetTrisSlider" type="range" min="1500" max="60000" step="500" value="8000" />
+            </div>
+
+            <div class="chip-row" id="polyChips">
+              <button type="button" data-tris="2500">Mobile 2.5K</button>
+              <button type="button" data-tris="8000" class="active">Prop 8K</button>
+              <button type="button" data-tris="25000">Hero 25K</button>
+              <button type="button" data-tris="50000">Ultra 50K</button>
+            </div>
+
+            <div class="field-slider">
+              <div class="slider-head">
+                <label for="smoothSlider">Taubin smoothing</label>
+                <span id="smoothVal" class="mono">2</span>
+              </div>
+              <input id="smoothSlider" type="range" min="0" max="6" step="1" value="2" />
+            </div>
+
+            <div class="field-row">
+              <label for="texSizeSelect">UV texture atlas</label>
+              <select id="texSizeSelect" class="control-select">
+                <option value="512">512 px (Low RAM)</option>
+                <option value="1024" selected>1024 px (Balanced)</option>
+                <option value="2048">2048 px (Sharp)</option>
+              </select>
+            </div>
+
+            <div class="toggle-grid">
+              <label class="check-item"><input id="bakeTexChk" type="checkbox" checked /><span>Bake UV texture</span></label>
+              <label class="check-item"><input id="removeFloatersChk" type="checkbox" checked /><span>Clean floaters</span></label>
+              <label class="check-item"><input id="autoGroundChk" type="checkbox" checked /><span>Ground at Y = 0</span></label>
+            </div>
+          </section>
+        </div>
+
+        <!-- Sticky Generate Footer -->
+        <div class="inspector-footer">
+          <div id="progressBox" class="progress-box hidden">
+            <div class="progress-meta">
+              <span id="progressMessage" class="progress-msg">Preparing…</span>
+              <span id="progressPct" class="mono">0%</span>
+            </div>
+            <div class="progress-track">
+              <div id="progressFill" class="progress-fill"></div>
+            </div>
+            <div class="progress-sub">
+              <span id="progressTiming" class="mono">0.0s · RAM —</span>
+              <button id="cancelJobBtn" type="button" class="text-danger">Cancel</button>
+            </div>
+          </div>
+
+          <div class="error-banner hidden" id="errorBanner"></div>
+
+          <button id="generateBtn" class="btn-primary" type="button">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75">
+              <path d="M10 2.5L17 6.5V13.5L10 17.5L3 13.5V6.5L10 2.5Z" stroke-linejoin="round"/>
+              <path d="M10 6.5V13.5M6.5 8.5L10 10.5L13.5 8.5" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span id="generateBtnLabel">Generate 3D Model</span>
+          </button>
+        </div>
+      </aside>
+
+      <!-- Center Full-Bleed 3D Viewport -->
+      <section class="viewport-pane" aria-label="Interactive 3D viewport">
+        <canvas id="viewerCanvas"></canvas>
+
+        <!-- Floating Viewport Top Controls -->
+        <div class="viewport-toolbar">
+          <div class="segmented" id="shadingModeGroup">
+            <button type="button" data-mode="pbr" class="active">PBR</button>
+            <button type="button" data-mode="clay">Clay</button>
+            <button type="button" data-mode="normals">Normals</button>
+            <button type="button" data-mode="wireframe">Wire</button>
+          </div>
+          <button id="wireOverlayBtn" class="vp-btn" type="button" title="Toggle wireframe overlay">Overlay</button>
+          <button id="turntableBtn" class="vp-btn" type="button" title="Toggle turntable rotation">Spin</button>
+          <select id="backdropSelect" class="vp-select" aria-label="Viewport backdrop">
+            <option value="studio_dark">Dark</option>
+            <option value="neutral_slate">Neutral</option>
+            <option value="light_clay">Clay</option>
+          </select>
+        </div>
+
+        <!-- Floating Camera Presets -->
+        <div class="camera-bar">
+          <button type="button" data-cam="three_quarter" title="3/4 Studio View">3/4</button>
+          <button type="button" data-cam="front" title="Front (+Z)">F</button>
+          <button type="button" data-cam="back" title="Back (-Z)">B</button>
+          <button type="button" data-cam="left" title="Left (-X)">L</button>
+          <button type="button" data-cam="right" title="Right (+X)">R</button>
+          <button type="button" data-cam="top" title="Top (+Y)">T</button>
+          <button type="button" data-cam="reset" title="Reset Camera">↺</button>
+        </div>
+
+        <!-- Empty State Overlay -->
+        <div id="emptyOverlay" class="empty-overlay">
+          <p class="empty-title">Drop a 2D image to reconstruct locally</p>
+          <p class="empty-sub">Or click a sample in the left panel to test Instant Sculpt 3D in under 2 seconds.</p>
+        </div>
+
+        <!-- Bottom-Left Live Mesh Telemetry Strip -->
+        <div id="statsStrip" class="stats-strip hidden">
+          <div class="stat-item"><span class="stat-k">Tris</span><span id="statTris" class="stat-v mono">—</span></div>
+          <div class="stat-item"><span class="stat-k">Verts</span><span id="statVerts" class="stat-v mono">—</span></div>
+          <div class="stat-item"><span class="stat-k">Size</span><span id="statDims" class="stat-v mono">—</span></div>
+          <div class="stat-item"><span class="stat-k">Mesh</span><span id="statWatertight" class="stat-v mono">—</span></div>
+          <div class="stat-item"><span class="stat-k">GLB</span><span id="statGlbSize" class="stat-v mono">—</span></div>
+          <div class="stat-item"><span class="stat-k">Time</span><span id="statTime" class="stat-v mono">—</span></div>
+        </div>
+      </section>
+
+      <!-- Right Assets & Export Drawer -->
+      <aside class="right-drawer" id="rightDrawer" aria-label="Export and local asset library">
+        <div class="export-section">
+          <div class="section-head">
+            <h2>Export Active Asset</h2>
+          </div>
+
+          <div id="noAssetExport" class="muted-note">Generate or select an asset from history to export game-ready files.</div>
+
+          <div id="exportActions" class="hidden">
+            <div class="active-asset-meta">
+              <strong id="exportAssetName">—</strong>
+              <span id="exportAssetSub" class="mono">—</span>
+            </div>
+
+            <div class="export-grid">
+              <button type="button" class="export-btn primary" data-export="glb">
+                <span>GLB</span><small>PBR · Unity/Godot</small>
+              </button>
+              <button type="button" class="export-btn" data-export="obj_zip">
+                <span>OBJ + MTL</span><small>Blender · ZIP</small>
+              </button>
+              <button type="button" class="export-btn" data-export="ply">
+                <span>PLY</span><small>Vertex Colors</small>
+              </button>
+              <button type="button" class="export-btn" data-export="stl">
+                <span>STL</span><small>3D Print / Solid</small>
+              </button>
+            </div>
+
+            <div class="export-links">
+              <button id="openFolderBtn" type="button" class="mini-btn full">Open Output Folder</button>
+              <button id="copyReportBtn" type="button" class="mini-btn full">Copy Report JSON</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="history-section">
+          <div class="section-head">
+            <h2>Local Library</h2>
+            <span id="historyCount" class="mono muted-count">0</span>
+          </div>
+          <div id="historyList" class="history-list"></div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Models Manager Modal -->
+  <div id="modelsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modelsModalTitle">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <div>
+          <h2 id="modelsModalTitle">Local Models Manager</h2>
+          <p class="modal-sub">All models run 100% locally. Downloads only start when you explicitly click Download.</p>
+        </div>
+        <button id="closeModelsModal" class="icon-btn" type="button" aria-label="Close models modal">✕</button>
+      </div>
+      <div id="modelsList" class="modal-body models-list"></div>
+    </div>
+  </div>
+
+  <!-- Hardware Profile Modal -->
+  <div id="hardwareModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="hwModalTitle">
+    <div class="modal-dialog compact">
+      <div class="modal-header">
+        <div>
+          <h2 id="hwModalTitle">Hardware Profile &amp; Memory Guard</h2>
+          <p class="modal-sub">Detected local capabilities and active optimizations for low-VRAM machines.</p>
+        </div>
+        <button id="closeHwModal" class="icon-btn" type="button" aria-label="Close hardware modal">✕</button>
+      </div>
+      <div id="hardwareBody" class="modal-body hardware-body"></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

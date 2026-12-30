@@ -403,6 +403,7 @@ def api_preprocess(
     raw_bytes, name = _resolve_input_bytes(file, sample_name)
     hw = get_hardware_profile()
     preset = PRESETS[hw.recommended_preset]
+    settings = _load_settings()
     u2netp_file = model_manager.model_path("u2netp") / "u2netp.onnx"
     prep = preprocess_image(
         source=raw_bytes,
@@ -411,6 +412,7 @@ def api_preprocess(
         foreground_fill=foreground_fill,
         u2netp_path=u2netp_file if u2netp_file.exists() else None,
         preset=preset,
+        provider=settings.get("provider_override"),
     )
     b64 = base64.b64encode(prep.preview_png_bytes()).decode("ascii")
     return {

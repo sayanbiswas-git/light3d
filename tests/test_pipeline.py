@@ -166,3 +166,15 @@ def test_smart_cutout_handles_dark_framed_screenshot():
     assert prep.rgba[15, 64, 3] == 0
     assert 0.15 < prep.foreground_ratio < 0.65
 
+
+def test_directml_error_detection_and_cpu_override():
+    from backend.hardware import build_session_options, is_gpu_runtime_error
+
+    err = RuntimeError("DmlCommandRecorder.cpp(371) 887A0007 The GPU will not respond to more commands")
+    assert is_gpu_runtime_error(err) is True
+    assert is_gpu_runtime_error(ValueError("bad image shape")) is False
+
+    _, providers = build_session_options(PRESETS["low_mem"], "CPUExecutionProvider")
+    assert providers == ["CPUExecutionProvider"]
+
+

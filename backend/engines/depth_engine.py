@@ -79,18 +79,21 @@ class DepthAnythingEngine(ReconstructionEngine):
         std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
         tensor = ((inp_img - mean) / std).transpose(2, 0, 1)[None, ...].astype(np.float32)
 
-        opts, providers = build_session_options(preset, options.provider_override)
-        sess = ort.InferenceSession(str(model_file), sess_options=opts, providers=providers)
-        used_provider = sess.get_providers()[0]
-        try:
-            progress("inference", 40.0, f"Predicting neural depth ({used_provider})…")
+        from backend.hardware import run_with_provider_fallback
+
+        def _infer_depth(sess, active_prov):
+            progress("inference", 40.0, f"Predicting neural depth ({active_prov})…")
             check_cancelled(cancel_event)
             in_name = sess.get_inputs()[0].name
-            depth_out = sess.run(None, {in_name: tensor})[0]
-        finally:
-            # Release ONNX session immediately before meshing
-            del sess
-            reclaim_memory()
+            return sess.run(None, {in_name: tensor})[0]
+
+        depth_out, used_provider = run_with_provider_fallback(
+            model_file,
+            preset,
+            options.provider_override,
+            _infer_depth,
+            on_fallback=lambda _err: progress("inference", 36.0, "DirectML GPU reset — retrying on CPU…"),
+        )
 
         depth = np.squeeze(depth_out).astype(np.float32)
         depth_rs = np.asarray(

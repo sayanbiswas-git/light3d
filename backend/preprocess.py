@@ -284,14 +284,13 @@ def _u2netp_cutout(
     std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
     inp = ((arr - mean) / std).transpose(2, 0, 1)[None, ...]
 
-    opts, providers = build_session_options(preset, provider)
-    sess = ort.InferenceSession(str(model_path), sess_options=opts, providers=providers)
-    try:
+    from backend.hardware import run_with_provider_fallback
+
+    def _infer(sess, _prov):
         input_name = sess.get_inputs()[0].name
-        pred = sess.run(None, {input_name: inp.astype(np.float32)})[0][0, 0]
-    finally:
-        del sess
-        reclaim_memory()
+        return sess.run(None, {input_name: inp.astype(np.float32)})[0][0, 0]
+
+    pred, _ = run_with_provider_fallback(model_path, preset, provider, _infer)
 
     pmin, pmax = float(np.min(pred)), float(np.max(pred))
     mask = (pred - pmin) / max(pmax - pmin, 1e-6)

@@ -254,12 +254,32 @@ def _choose_recommended_provider(providers: list[str], primary_gpu: GpuInfo) -> 
     return "CPUExecutionProvider"
 
 
+_GPU_ERROR_MARKERS = (
+    "887a0007",
+    "887a0005",
+    "887a0006",
+    "dmlcommandrecorder",
+    "dmlexecutionprovider",
+    "dxgi_error",
+    "gpu will not respond",
+    "device removed",
+    "device reset",
+    "out of memory",
+    "failed to allocate",
+)
+
+
+def is_gpu_runtime_error(exc: Exception) -> bool:
+    """Detect DirectML/DXGI TDR resets (e.g. 0x887A0007) or GPU OOM failures."""
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _GPU_ERROR_MARKERS)
+
+
 def build_session_options(preset: HardwarePreset, provider: str | None = None):
     """Create memory-conscious ONNX Runtime session options and provider list."""
     import onnxruntime as ort
 
     opts = ort.SessionOptions()
-    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
     opts.enable_cpu_mem_arena = False  # Prevents arena ballooning on 8GB RAM laptops
     opts.enable_mem_pattern = False
     opts.intra_op_num_threads = preset.cpu_threads
@@ -270,18 +290,67 @@ def build_session_options(preset: HardwarePreset, provider: str | None = None):
 
     ordered: list[Any] = []
     if target == "DmlExecutionProvider" and "DmlExecutionProvider" in avail:
-        # Use device_id=0 (preferring discrete GPU via Windows GPU preferences)
+        # ORT_ENABLE_BASIC avoids unstable graph fusions that trigger 887A0007 on AMD RDNA2/DirectML
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
         opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
         ordered.append(("DmlExecutionProvider", {"device_id": 0}))
+        ordered.append("CPUExecutionProvider")
     elif target == "CUDAExecutionProvider" and "CUDAExecutionProvider" in avail:
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         ordered.append(("CUDAExecutionProvider", {"arena_extend_strategy": "kSameAsRequested"}))
+        ordered.append("CPUExecutionProvider")
     elif target == "ROCMExecutionProvider" and "ROCMExecutionProvider" in avail:
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         ordered.append("ROCMExecutionProvider")
+        ordered.append("CPUExecutionProvider")
     elif target == "CoreMLExecutionProvider" and "CoreMLExecutionProvider" in avail:
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
         ordered.append("CoreMLExecutionProvider")
+        ordered.append("CPUExecutionProvider")
+    else:
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        ordered.append("CPUExecutionProvider")
 
-    ordered.append("CPUExecutionProvider")
     return opts, ordered
+
+
+def run_with_provider_fallback(
+    model_path: Any,
+    preset: HardwarePreset,
+    provider: str | None,
+    run_fn: Any,
+    on_fallback: Any | None = None,
+):
+    """Run an ONNX Runtime session callback, auto-retrying on CPU if DirectML/GPU resets."""
+    import onnxruntime as ort
+
+    attempts = [provider]
+    if provider != "CPUExecutionProvider":
+        attempts.append("CPUExecutionProvider")
+
+    last_exc: Exception | None = None
+    for idx, prov in enumerate(attempts):
+        opts, providers = build_session_options(preset, prov)
+        sess = None
+        try:
+            sess = ort.InferenceSession(str(model_path), sess_options=opts, providers=providers)
+            active_provider = sess.get_providers()[0]
+            return run_fn(sess, active_provider), active_provider
+        except Exception as exc:
+            last_exc = exc
+            can_retry_cpu = idx == 0 and len(attempts) > 1 and prov != "CPUExecutionProvider" and is_gpu_runtime_error(exc)
+            if not can_retry_cpu:
+                raise
+            if on_fallback:
+                on_fallback(str(exc))
+        finally:
+            if sess is not None:
+                del sess
+            reclaim_memory()
+
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("ONNX inference failed unexpectedly.")
 
 
 def get_live_memory_stats() -> dict[str, Any]:

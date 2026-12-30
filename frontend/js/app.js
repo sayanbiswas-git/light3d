@@ -63,8 +63,12 @@ async function apiJson(url, opts = {}) {
 /* ── Hardware & Telemetry ─────────────────────────────────────────── */
 async function loadHardware() {
   try {
-    const hw = await apiJson('/api/hardware');
+    const [hw, settings] = await Promise.all([
+      apiJson('/api/hardware'),
+      apiJson('/api/settings').catch(() => ({})),
+    ]);
     state.hardware = hw;
+    state.providerOverride = settings?.provider_override || null;
     updateTelemetryUI(hw.live, hw);
     // Apply hardware-recommended preset on initial boot
     if (hw.recommended_preset && hw.presets?.[hw.recommended_preset]) {
@@ -82,7 +86,8 @@ function updateTelemetryUI(live, hw = state.hardware) {
     dot.classList.toggle('warn', live.ram_percent > 85);
   }
   if (hw) {
-    const pShort = (hw.recommended_provider || 'CPUExecutionProvider')
+    const active = state.providerOverride || hw.recommended_provider || 'CPUExecutionProvider';
+    const pShort = active
       .replace('ExecutionProvider', '')
       .replace('Dml', 'DirectML');
     $('providerTelemetry').textContent = pShort;
@@ -94,21 +99,47 @@ function renderHardwareModal() {
   if (!hw) return;
   const gpuLabel = hw.primary_gpu?.name || 'CPU Only';
   const vram = hw.primary_gpu?.vram_mb ? `${(hw.primary_gpu.vram_mb / 1024).toFixed(1)} GB` : 'Shared / N/A';
+  const curOverride = state.providerOverride || '';
+  const hasDml = (hw.available_providers || []).includes('DmlExecutionProvider');
   $('hardwareBody').innerHTML = `
     <div class="hw-grid">
       <div class="hw-kv"><div class="hw-k">Operating System</div><div class="hw-v">${hw.os_name} ${hw.os_version}</div></div>
       <div class="hw-kv"><div class="hw-k">Processor</div><div class="hw-v">${hw.cpu_name}</div></div>
       <div class="hw-kv"><div class="hw-k">GPU</div><div class="hw-v">${gpuLabel}</div></div>
       <div class="hw-kv"><div class="hw-k">VRAM / RAM</div><div class="hw-v mono">${vram} · ${hw.ram_total_gb} GB RAM</div></div>
-      <div class="hw-kv"><div class="hw-k">Active Provider</div><div class="hw-v mono">${hw.recommended_provider}</div></div>
+      <div class="hw-kv"><div class="hw-k">Active Provider</div><div class="hw-v mono">${curOverride || hw.recommended_provider}</div></div>
       <div class="hw-kv"><div class="hw-k">Recommended Profile</div><div class="hw-v">${hw.presets[hw.recommended_preset]?.label || hw.recommended_preset}</div></div>
+    </div>
+    <div class="field-row" style="margin-top:4px;">
+      <label for="providerOverrideSelect">Execution Provider</label>
+      <select id="providerOverrideSelect" class="control-select">
+        <option value="" ${curOverride === '' ? 'selected' : ''}>Auto (DirectML → CPU fallback)</option>
+        ${hasDml ? `<option value="DmlExecutionProvider" ${curOverride === 'DmlExecutionProvider' ? 'selected' : ''}>DirectML (AMD/Intel GPU)</option>` : ''}
+        <option value="CPUExecutionProvider" ${curOverride === 'CPUExecutionProvider' ? 'selected' : ''}>CPU Only (Most Stable)</option>
+      </select>
     </div>
     <ul class="hw-notes">
       ${(hw.notes || []).map((n) => `<li>${n}</li>`).join('')}
+      <li>If DirectML hits a Windows GPU reset (<code>0x887A0007</code>), Light3D now automatically falls back to CPU.</li>
       <li>Available ONNX providers: <span class="mono">${(hw.available_providers || []).join(', ')}</span></li>
       <li>Optional external Lux3D GGUF CLI: <span class="mono">${hw.has_lux3d_cli ? 'Detected' : 'Not installed'}</span></li>
     </ul>
   `;
+  $('providerOverrideSelect')?.addEventListener('change', async (e) => {
+    const val = e.target.value || null;
+    try {
+      await apiJson('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider_override: val }),
+      });
+      state.providerOverride = val;
+      updateTelemetryUI(null, hw);
+      showToast(val ? `Provider pinned to ${val}` : 'Provider set to Auto (with CPU fallback)');
+    } catch (err) {
+      showToast(`Failed to save provider: ${err.message}`);
+    }
+  });
 }
 
 /* ── Engines & Presets ────────────────────────────────────────────── */

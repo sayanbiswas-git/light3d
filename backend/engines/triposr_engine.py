@@ -104,18 +104,21 @@ class TripoSROnnxEngine(ReconstructionEngine):
         arr = image.rgb_on_gray.astype(np.float32) / 255.0
         inp = arr.transpose(2, 0, 1)[None, ...].astype(np.float32)
 
-        opts, providers = build_session_options(preset, options.provider_override)
-        triplane_sess = ort.InferenceSession(str(triplane_path), sess_options=opts, providers=providers)
-        used_provider = triplane_sess.get_providers()[0]
-        try:
-            progress("inference", 28.0, f"Encoding image to 3D triplane ({used_provider})…")
+        from backend.hardware import run_with_provider_fallback
+
+        def _run_triplane(sess, active_prov):
+            progress("inference", 28.0, f"Encoding image to 3D triplane ({active_prov})…")
             check_cancelled(cancel_event)
-            in_name = triplane_sess.get_inputs()[0].name
-            triplane = triplane_sess.run(None, {in_name: inp})[0].astype(np.float32)
-        finally:
-            if preset.release_encoder_early:
-                del triplane_sess
-                reclaim_memory()
+            in_name = sess.get_inputs()[0].name
+            return sess.run(None, {in_name: inp})[0].astype(np.float32)
+
+        triplane, used_provider = run_with_provider_fallback(
+            triplane_path,
+            preset,
+            options.provider_override,
+            _run_triplane,
+            on_fallback=lambda _err: progress("inference", 24.0, "DirectML GPU reset on encoder — retrying on CPU…"),
+        )
 
         # Step 2: Load tiny nerf.onnx (~180 KB) and evaluate 3D density grid in low-memory chunks
         progress("inference", 40.0, f"Sampling {grid_res}³ neural density field (chunk {chunk_size:,})…")
@@ -123,17 +126,13 @@ class TripoSROnnxEngine(ReconstructionEngine):
 
         coords = np.linspace(-radius, radius, grid_res, dtype=np.float32)
         total_pts = grid_res * grid_res * grid_res
-        densities = np.empty(total_pts, dtype=np.float32)
+        x_grid, y_grid = np.meshgrid(coords, coords, indexing="ij")
+        xy_flat = np.stack([x_grid, y_grid], axis=-1).reshape(-1, 2)  # (R^2, 2)
+        pts_per_slice = xy_flat.shape[0]
 
-        nerf_opts, nerf_providers = build_session_options(preset, options.provider_override)
-        nerf_sess = ort.InferenceSession(str(nerf_path), sess_options=nerf_opts, providers=nerf_providers)
-        try:
-            # Evaluate slice-by-slice to avoid holding [16M, 3] xyz array in 8GB RAM!
+        def _run_nerf_pipeline(nerf_sess, nerf_prov):
+            densities = np.empty(total_pts, dtype=np.float32)
             write_idx = 0
-            x_grid, y_grid = np.meshgrid(coords, coords, indexing="ij")
-            xy_flat = np.stack([x_grid, y_grid], axis=-1).reshape(-1, 2)  # (R^2, 2)
-            pts_per_slice = xy_flat.shape[0]
-
             for zi, z_val in enumerate(coords):
                 check_cancelled(cancel_event)
                 slice_xyz = np.empty((pts_per_slice, 3), dtype=np.float32)
@@ -148,7 +147,7 @@ class TripoSROnnxEngine(ReconstructionEngine):
 
                 if zi % max(1, grid_res // 24) == 0:
                     frac = (zi + 1) / grid_res
-                    progress("inference", 40.0 + frac * 34.0, f"Sampling density slices ({zi + 1}/{grid_res})…")
+                    progress("inference", 40.0 + frac * 34.0, f"Sampling density slices ({zi + 1}/{grid_res}, {nerf_prov})…")
 
             density_grid = densities.reshape(grid_res, grid_res, grid_res)
             del densities
@@ -176,8 +175,20 @@ class TripoSROnnxEngine(ReconstructionEngine):
                 c_out = nerf_sess.run(None, {"triplane": triplane, "xyz": sub})[1]
                 c_arr = np.asarray(c_out, dtype=np.float32).reshape(sub.shape[0], -1)[:, :3]
                 colors[start : start + sub.shape[0]] = c_arr
+            return verts_norm, faces, colors, level
+
+        try:
+            # Prefer CPU for tiny chunked grid_sample loop on 4GB Safe preset to avoid DML TDR resets
+            nerf_pref = "CPUExecutionProvider" if preset.id == "low_mem" and not options.provider_override else options.provider_override
+            (verts_norm, faces, colors, level), nerf_provider = run_with_provider_fallback(
+                nerf_path,
+                preset,
+                nerf_pref,
+                _run_nerf_pipeline,
+                on_fallback=lambda _err: progress("inference", 40.0, "DirectML GPU reset on NeRF — retrying on CPU…"),
+            )
+            used_provider = f"{used_provider}+{nerf_provider}" if nerf_provider != used_provider else used_provider
         finally:
-            del nerf_sess
             del triplane
             reclaim_memory()
 

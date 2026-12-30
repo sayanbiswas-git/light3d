@@ -169,6 +169,11 @@ def build_volumetric_mesh_from_heightfield(
     if progress:
         progress("extract", 70.0, "Extracting watertight mesh (Marching Cubes)…")
 
+    vmin, vmax = float(np.min(volume)), float(np.max(volume))
+    if not (vmin < 0.0 < vmax):
+        raise ValueError(
+            "No solid silhouette found to sculpt. Check the Cutout preview or switch Background to 'Keep Full Frame'."
+        )
     verts, faces, normals, _ = marching_cubes(volume, level=0.0, allow_degenerate=False)
 
     # Map voxel indices (row=y, col=x, depth=z) to centered Y-up world coords

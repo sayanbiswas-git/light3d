@@ -266,6 +266,9 @@ _GPU_ERROR_MARKERS = (
     "device reset",
     "out of memory",
     "failed to allocate",
+    "invalid/nan",
+    "degenerate triplane",
+    "non-finite",
 )
 
 

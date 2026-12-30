@@ -160,6 +160,8 @@ def _encode_triplane_isolated(
                         progress("inference", 22.0, "DirectML GPU reset on encoder — retrying on CPU…")
                     elif line.startswith("DONE:"):
                         used_prov = line.split(":", 1)[1]
+                    elif line == "":
+                        time.sleep(0.05)
                 else:
                     time.sleep(0.2)
 
@@ -171,7 +173,9 @@ def _encode_triplane_isolated(
 
             if proc.returncode == 0 and out_file.exists():
                 triplane = np.load(out_file).astype(np.float32)
-                return triplane, used_prov
+                if np.all(np.isfinite(triplane)) and float(np.std(triplane)) >= 1e-5:
+                    return triplane, used_prov
+                raise RuntimeError("DirectML returned invalid/NaN triplane from worker")
 
             raise RuntimeError((rem_err or "").strip() or f"Encoder worker exited with code {proc.returncode}")
         except Exception as exc:
@@ -183,7 +187,10 @@ def _encode_triplane_isolated(
                 progress("inference", 26.0, f"Encoding image to 3D triplane ({active_prov})…")
                 check_cancelled(cancel_event)
                 in_name = sess.get_inputs()[0].name
-                return sess.run(None, {in_name: arr})[0].astype(np.float32)
+                out = sess.run(None, {in_name: arr})[0].astype(np.float32)
+                if not np.all(np.isfinite(out)) or float(np.std(out)) < 1e-5:
+                    raise RuntimeError(f"DirectML returned invalid/NaN triplane on {active_prov}")
+                return out
 
             return run_with_provider_fallback(
                 triplane_path,
@@ -303,11 +310,25 @@ class TripoSROnnxEngine(ReconstructionEngine):
                     frac = (xi + 1) / grid_res
                     progress("inference", 42.0 + frac * 34.0, f"Sampling density slices ({xi + 1}/{grid_res}, {dec_prov})…")
 
-            # Adaptive fallback only if user threshold completely misses density range
+            # Guard against NaN/Inf or flat all-zero density fields from GPU/DirectML glitches
+            if not np.all(np.isfinite(density_grid)):
+                if dec_prov != "CPUExecutionProvider":
+                    raise RuntimeError(f"DirectML returned non-finite density values on {dec_prov}")
+                density_grid = np.nan_to_num(density_grid, nan=0.0, posinf=1e4, neginf=0.0)
+
             dmin, dmax = float(np.min(density_grid)), float(np.max(density_grid))
+            if dmax <= dmin + 1e-6:
+                if dec_prov != "CPUExecutionProvider":
+                    raise RuntimeError(f"DirectML returned degenerate flat density field on {dec_prov}")
+                raise ValueError(
+                    "TripoSR returned an empty 3D density field. "
+                    "Try switching Execution Provider to 'CPU Only' (click the RAM/provider badge) "
+                    "or check that the Cutout preview shows your subject clearly."
+                )
+
             level = float(options.mc_threshold)
             if not (dmin < level < dmax):
-                level = dmin + (dmax - dmin) * 0.25 if dmax > dmin else 0.0
+                level = dmin + (dmax - dmin) * 0.25
 
             progress("extract", 77.0, "Extracting 3D mesh (Marching Cubes)…")
             check_cancelled(cancel_event)
@@ -348,6 +369,7 @@ class TripoSROnnxEngine(ReconstructionEngine):
             del triplane
             reclaim_memory()
 
+        colors = np.nan_to_num(colors, nan=0.5, posinf=1.0, neginf=0.0)
         # Legacy raw-logit guard (Q8 decoder already folds sigmoid)
         if float(np.max(colors)) > 1.5 or float(np.min(colors)) < -0.1:
             colors = 1.0 / (1.0 + np.exp(-np.clip(colors, -15.0, 15.0)))

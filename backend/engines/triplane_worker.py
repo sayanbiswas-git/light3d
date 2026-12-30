@@ -37,7 +37,10 @@ def main() -> int:
     def _run(sess, active_prov):
         print(f"PROVIDER:{active_prov}", flush=True)
         in_name = sess.get_inputs()[0].name
-        return sess.run(None, {in_name: arr})[0].astype(np.float32)
+        out = sess.run(None, {in_name: arr})[0].astype(np.float32)
+        if not np.all(np.isfinite(out)) or float(np.std(out)) < 1e-5:
+            raise RuntimeError(f"DirectML returned invalid/NaN triplane on {active_prov}")
+        return out
 
     triplane, used_prov = run_with_provider_fallback(
         Path(args.model),

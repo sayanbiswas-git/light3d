@@ -50,7 +50,7 @@ class GenerationOptions:
 class RawMeshResult:
     mesh: trimesh.Trimesh
     engine_id: str
-    projection_mode: str  # "dual_planar" | "box_atlas" | "vertex_only"
+    projection_mode: str  # "dual_planar" | "hybrid_front" | "box_atlas" | "vertex_only"
     metadata: dict[str, Any] = field(default_factory=dict)
     depth_map: np.ndarray | None = None  # optional debug preview
 

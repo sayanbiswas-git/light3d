@@ -374,27 +374,33 @@ class TripoSROnnxEngine(ReconstructionEngine):
         if float(np.max(colors)) > 1.5 or float(np.min(colors)) < -0.1:
             colors = 1.0 / (1.0 + np.exp(-np.clip(colors, -15.0, 15.0)))
         colors = np.clip(colors, 0.0, 1.0)
-        # glTF 2.0 COLOR_0 is strictly linear RGB; TripoSR outputs sRGB.
-        colors_lin = np.where(colors <= 0.04045, colors / 12.92, np.power((colors + 0.055) / 1.055, 2.4))
-        rgb_u8 = np.clip(colors_lin * 255.0, 0, 255).astype(np.uint8)
+        # Keep perceptual sRGB in mesh.visual.vertex_colors so OBJ, PLY, and baked PNG atlases
+        # stay accurate without shadow banding. mesh_ops converts to linear RGB only when
+        # exporting a vertex-color-only GLB (glTF 2.0 COLOR_0 requirement).
+        rgb_u8 = np.clip(np.round(colors * 255.0), 0, 255).astype(np.uint8)
         rgba_u8 = np.concatenate([rgb_u8, np.full((len(rgb_u8), 1), 255, dtype=np.uint8)], axis=1)
 
         # Canonical TripoSR frame: +Z is UP, +X is FRONT, +Y is RIGHT.
         # Proper rotation (det = +1) to glTF Y-up facing +Z: (x', y', z') = (y, z, x)
         verts_yup = np.column_stack([verts_xyz[:, 1], verts_xyz[:, 2], verts_xyz[:, 0]])
         mesh = trimesh.Trimesh(vertices=verts_yup, faces=faces, vertex_colors=rgba_u8, process=True)
+        try:
+            trimesh.repair.fix_normals(mesh)
+        except Exception:
+            pass
 
-        # Use crisp COLOR_0 vertex colors directly (no blurry low-res splat UV artifacts)
+        proj_mode = "hybrid_front" if options.bake_texture else "vertex_only"
         return RawMeshResult(
             mesh=mesh,
             engine_id=self.id,
-            projection_mode="vertex_only",
+            projection_mode=proj_mode,
             metadata={
                 "provider": used_provider,
                 "weights_precision": weights_precision,
                 "grid_resolution": grid_res,
                 "chunk_size": chunk_size,
                 "mc_level": round(level, 3),
+                "vertex_color_space": "srgb_requires_gltf_linear",
                 "inference_ms": int((time.monotonic() - t0) * 1000),
             },
         )

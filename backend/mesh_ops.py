@@ -118,8 +118,16 @@ def _decimate_mesh(mesh: trimesh.Trimesh, target_triangles: int) -> trimesh.Trim
     colors_out = None
     if orig_colors is not None:
         tree = cKDTree(orig_verts)
-        _, idx = tree.query(new_v, k=1)
-        colors_out = orig_colors[idx]
+        k = min(4, len(orig_verts))
+        dists, idxs = tree.query(new_v, k=k)
+        if k == 1:
+            colors_out = orig_colors[idxs]
+        else:
+            dists = np.maximum(dists, 1e-6)
+            weights = 1.0 / dists
+            weights /= np.sum(weights, axis=1, keepdims=True)
+            blended = np.sum(orig_colors[idxs].astype(np.float32) * weights[..., None], axis=1)
+            colors_out = np.clip(np.round(blended), 0, 255).astype(np.uint8)
 
     out = trimesh.Trimesh(vertices=new_v, faces=new_f, vertex_colors=colors_out, process=True)
     return out
@@ -378,6 +386,348 @@ def _apply_box_atlas_uv_and_texture(
     return tex_mesh, atlas_img
 
 
+def _srgb_to_linear_u8(rgb_u8: np.ndarray) -> np.ndarray:
+    """Convert IEC 61966-2-1 sRGB uint8 colors to linear RGB uint8 for glTF 2.0 COLOR_0."""
+    c = np.clip(rgb_u8.astype(np.float32) / 255.0, 0.0, 1.0)
+    lin = np.where(c <= 0.04045, c / 12.92, np.power((c + 0.055) / 1.055, 2.4))
+    return np.clip(np.round(lin * 255.0), 0, 255).astype(np.uint8)
+
+
+def _rasterize_tri_zbuf(
+    canvas: np.ndarray,
+    zbuf: np.ndarray,
+    x0: float,
+    y0: float,
+    z0: float,
+    c0: np.ndarray,
+    x1: float,
+    y1: float,
+    z1: float,
+    c1: np.ndarray,
+    x2: float,
+    y2: float,
+    z2: float,
+    c2: np.ndarray,
+) -> None:
+    """Barycentric triangle rasterizer with Z-buffer into a float32 canvas."""
+    h, w = zbuf.shape
+    minx = max(0, int(np.floor(min(x0, x1, x2))))
+    maxx = min(w - 1, int(np.ceil(max(x0, x1, x2))))
+    miny = max(0, int(np.floor(min(y0, y1, y2))))
+    maxy = min(h - 1, int(np.ceil(max(y0, y1, y2))))
+    if maxx < minx or maxy < miny:
+        return
+    denom = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
+    if abs(denom) < 1e-8:
+        return
+    inv_d = 1.0 / denom
+    xs = np.arange(minx, maxx + 1, dtype=np.float32)[None, :]
+    ys = np.arange(miny, maxy + 1, dtype=np.float32)[:, None]
+    w0 = ((y1 - y2) * (xs - x2) + (x2 - x1) * (ys - y2)) * inv_d
+    w1 = ((y2 - y0) * (xs - x2) + (x0 - x2) * (ys - y2)) * inv_d
+    w2 = 1.0 - w0 - w1
+    inside = (w0 >= -1e-4) & (w1 >= -1e-4) & (w2 >= -1e-4)
+    if not np.any(inside):
+        return
+    z = w0 * z0 + w1 * z1 + w2 * z2
+    sub_z = zbuf[miny : maxy + 1, minx : maxx + 1]
+    upd = inside & (z > sub_z)
+    if not np.any(upd):
+        return
+    sub_z[upd] = z[upd]
+    sub_c = canvas[miny : maxy + 1, minx : maxx + 1]
+    sub_c[upd] = (w0[..., None] * c0 + w1[..., None] * c1 + w2[..., None] * c2)[upd]
+
+
+def _find_best_xy_alignment(
+    verts: np.ndarray,
+    faces: np.ndarray,
+    mask_bool: np.ndarray,
+) -> tuple[float, float, float, float, tuple[int, int, int, int]]:
+    """Align mesh front XY silhouette to foreground cutout crop maximizing IoU."""
+    ys, xs = np.where(mask_bool)
+    if len(xs) == 0 or len(ys) == 0:
+        h, w = mask_bool.shape
+        return 0.0, 1.0, 0.0, 0.0, (0, 0, w, h)
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    crop_m = mask_bool[y0:y1, x0:x1]
+
+    s = 96
+    m_small = np.asarray(Image.fromarray((crop_m * 255).astype(np.uint8)).resize((s, s), Image.NEAREST)) > 127
+
+    vx0, vx1 = float(verts[:, 0].min()), float(verts[:, 0].max())
+    vy0, vy1 = float(verts[:, 1].min()), float(verts[:, 1].max())
+    nx = (verts[:, 0] - vx0) / max(vx1 - vx0, 1e-6)
+    ny = 1.0 - (verts[:, 1] - vy0) / max(vy1 - vy0, 1e-6)
+
+    dummy = np.zeros((s, s, 1), dtype=np.float32)
+    zb = np.full((s, s), -1e9, dtype=np.float32)
+    sx_p = (nx * (s - 1)).astype(np.float32)
+    sy_p = (ny * (s - 1)).astype(np.float32)
+    vz = verts[:, 2].astype(np.float32)
+    ones = np.ones(1, dtype=np.float32)
+    for tri in faces:
+        i0, i1, i2 = int(tri[0]), int(tri[1]), int(tri[2])
+        _rasterize_tri_zbuf(dummy, zb, sx_p[i0], sy_p[i0], vz[i0], ones, sx_p[i1], sy_p[i1], vz[i1], ones, sx_p[i2], sy_p[i2], vz[i2], ones)
+    m_mesh = zb > -1e8
+
+    best_iou = -1.0
+    best_sc, best_dx, best_dy = 1.0, 0.0, 0.0
+    grid_u, grid_v = np.meshgrid(np.linspace(0.0, 1.0, s), np.linspace(0.0, 1.0, s))
+    for sc in (0.94, 0.97, 1.0, 1.03, 1.06):
+        for dx in (-0.06, -0.04, -0.02, 0.0, 0.02, 0.04, 0.06):
+            for dy in (-0.04, -0.02, 0.0, 0.02, 0.04):
+                su = np.round((0.5 + (grid_u - 0.5) * sc + dx) * (s - 1)).astype(np.int32)
+                sv = np.round((0.5 + (grid_v - 0.5) * sc + dy) * (s - 1)).astype(np.int32)
+                inb = (su >= 0) & (su < s) & (sv >= 0) & (sv < s)
+                sampled = np.zeros_like(m_small)
+                sampled[inb] = m_small[sv[inb], su[inb]]
+                inter = float(np.sum(sampled & m_mesh))
+                union = float(np.sum(sampled | m_mesh))
+                iou = inter / max(union, 1.0)
+                if iou > best_iou:
+                    best_iou = iou
+                    best_sc, best_dx, best_dy = sc, dx, dy
+    return best_iou, best_sc, best_dx, best_dy, (x0, y0, x1, y1)
+
+
+def _apply_hybrid_front_uv_and_texture(
+    mesh: trimesh.Trimesh,
+    image: PreprocessedImage,
+    texture_size: int = 1024,
+) -> tuple[trimesh.Trimesh, Image.Image]:
+    """Square 6-tile atlas combining crisp front-image projection with smooth neural colors.
+
+    Layout inside (tex_s x tex_s):
+      Top-left  (512x512 @ 1K): +Z Front (high-res input image gated by eroded mask & Z-buffer)
+      Top-right (512x512 @ 1K): -Z Back  (smooth barycentric neural colors + occluded +Z faces)
+      Bottom 4 strips (256x512): +X, -X, +Y, -Y (smooth barycentric neural colors, zero stretching)
+    """
+    tex_s = int(np.clip(texture_size, 512, 2048))
+    # Round down to multiple of 4 so all tiles partition cleanly
+    tex_s = (tex_s // 4) * 4
+    half = tex_s // 2
+    quarter = tex_s // 4
+
+    verts = np.asarray(mesh.vertices, dtype=np.float32)
+    faces = np.asarray(mesh.faces, dtype=np.int64)
+    fnorm = np.asarray(mesh.face_normals, dtype=np.float32)
+    vnorm = np.asarray(mesh.vertex_normals, dtype=np.float32)
+    vrgb = _extract_vertex_rgb(mesh).astype(np.float32)
+
+    vmin = verts.min(axis=0)
+    vmax = verts.max(axis=0)
+    span = np.maximum(vmax - vmin, 1e-6)
+    norm_v = (verts - vmin) / span  # [0, 1]^3
+
+    # Build foreground alignment & eroded inner mask (prevents white anti-alias fringe bleed)
+    fg = image.mask > 0.40
+    use_photo = False
+    crop_rgb: np.ndarray | None = None
+    crop_conf: np.ndarray | None = None
+    sc, dx, dy = 1.0, 0.0, 0.0
+    if np.any(fg):
+        iou, sc, dx, dy, (cx0, cy0, cx1, cy1) = _find_best_xy_alignment(verts, faces, fg)
+        if iou >= 0.60:
+            use_photo = True
+            fg_inner = ndimage.binary_erosion(fg, iterations=2)
+            if not np.any(fg_inner):
+                fg_inner = fg
+            dilated = _dilate_colors_into_background(image.rgba[..., :3], fg_inner)
+            conf = ndimage.gaussian_filter(fg_inner.astype(np.float32), sigma=1.0)
+            conf = np.clip((conf - 0.15) / 0.70, 0.0, 1.0)
+            crop_rgb = dilated[cy0:cy1, cx0:cx1].astype(np.float32)
+            crop_conf = conf[cy0:cy1, cx0:cx1]
+
+    # Classify each face: give ALL front-facing curved surfaces (fn.z > 0.25) to the unified
+    # +Z front tile so rounded visors, bevels, and snouts never tear into side tiles.
+    abs_n = np.abs(fnorm)
+    axis = np.argmax(abs_n, axis=1)
+    sign = np.take_along_axis(fnorm, axis[:, None], axis=1).ravel() >= 0.0
+    face_slot = axis * 2 + np.where(sign, 0, 1)
+    face_slot[fnorm[:, 2] > 0.25] = 4
+
+    # Reassign deeply occluded +Z faces (e.g. rear leg behind front leg) to -Z
+    # so the front photo never ghosts onto hidden geometry.
+    front_faces = np.where(face_slot == 4)[0]
+    if use_photo and len(front_faces) > 0:
+        zb_res = 256
+        fzb = np.full((zb_res, zb_res), -1e9, dtype=np.float32)
+        fdummy = np.zeros((zb_res, zb_res, 1), dtype=np.float32)
+        fx = (norm_v[:, 0] * (zb_res - 1)).astype(np.float32)
+        fy = ((1.0 - norm_v[:, 1]) * (zb_res - 1)).astype(np.float32)
+        fz = verts[:, 2]
+        ones = np.ones(1, dtype=np.float32)
+        for tri in faces:
+            i0, i1, i2 = int(tri[0]), int(tri[1]), int(tri[2])
+            _rasterize_tri_zbuf(fdummy, fzb, fx[i0], fy[i0], fz[i0], ones, fx[i1], fy[i1], fz[i1], ones, fx[i2], fy[i2], fz[i2], ones)
+        c_pts = (norm_v[faces[front_faces, 0]] + norm_v[faces[front_faces, 1]] + norm_v[faces[front_faces, 2]]) / 3.0
+        c_z = (fz[faces[front_faces, 0]] + fz[faces[front_faces, 1]] + fz[faces[front_faces, 2]]) / 3.0
+        cpx = np.clip(np.round(c_pts[:, 0] * (zb_res - 1)).astype(np.int32), 0, zb_res - 1)
+        cpy = np.clip(np.round((1.0 - c_pts[:, 1]) * (zb_res - 1)).astype(np.int32), 0, zb_res - 1)
+        occ_tol = 0.12 * float(span[2])
+        occluded = (fzb[cpy, cpx] - c_z) > occ_tol
+        face_slot[front_faces[occluded]] = 5
+
+    # Tile pixel boxes: (x_start, y_start, x_end, y_end)
+    tile_rects = {
+        4: (0, 0, half, half),                # +Z Front (full 512x512 @ 1K)
+        5: (half, 0, tex_s, half),            # -Z Back  (full 512x512 @ 1K)
+        0: (0, half, quarter, tex_s),         # +X Right
+        1: (quarter, half, half, tex_s),      # -X Left
+        2: (half, half, half + quarter, tex_s),  # +Y Top
+        3: (half + quarter, half, tex_s, tex_s),  # -Y Bottom
+    }
+
+    def _project_slot(slot: int, p: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        if slot == 4:  # +Z front
+            return p[:, 0], p[:, 1], p[:, 2]
+        if slot == 5:  # -Z back
+            return 1.0 - p[:, 0], p[:, 1], -p[:, 2]
+        if slot == 0:  # +X right
+            return 1.0 - p[:, 2], p[:, 1], p[:, 0]
+        if slot == 1:  # -X left
+            return p[:, 2], p[:, 1], -p[:, 0]
+        if slot == 2:  # +Y top
+            return p[:, 0], 1.0 - p[:, 2], p[:, 1]
+        return p[:, 0], p[:, 2], -p[:, 1]  # -Y bottom
+
+    atlas = np.full((tex_s, tex_s, 3), 128, dtype=np.uint8)
+    tri_orig_idx = faces.reshape(-1)
+    tri_verts = verts[tri_orig_idx]
+    tri_slot = np.repeat(face_slot, 3)
+    tri_norm = norm_v[tri_orig_idx]
+    uv = np.zeros((len(tri_verts), 2), dtype=np.float32)
+
+    for slot in range(6):
+        x0, y0, x1, y1 = tile_rects[slot]
+        tw, th = x1 - x0, y1 - y0
+        pad_x = max(3, int(tw * 0.025))
+        pad_y = max(3, int(th * 0.025))
+        inner_w = max(tw - 1 - 2 * pad_x, 1)
+        inner_h = max(th - 1 - 2 * pad_y, 1)
+
+        s_all, t_all, d_all = _project_slot(slot, norm_v)
+
+        # Assign UV coordinates for all corner vertices in this slot
+        m_tri = tri_slot == slot
+        if np.any(m_tri):
+            ms, mt, _ = _project_slot(slot, tri_norm[m_tri])
+            px_u = x0 + pad_x + np.clip(ms, 0.0, 1.0) * inner_w
+            py_v = y0 + pad_y + (1.0 - np.clip(mt, 0.0, 1.0)) * inner_h
+            uv[m_tri, 0] = (px_u + 0.5) / tex_s
+            uv[m_tri, 1] = 1.0 - ((py_v + 0.5) / tex_s)
+
+        slot_face_ids = np.where(face_slot == slot)[0]
+        if len(slot_face_ids) == 0:
+            continue
+
+        tile_c = np.zeros((th, tw, 3), dtype=np.float32)
+        tile_z = np.full((th, tw), -1e9, dtype=np.float32)
+        # Only track front-normal buffer on +Z when projecting the input image
+        do_photo_tile = slot == 4 and use_photo and crop_rgb is not None and crop_conf is not None
+        tile_aux = np.zeros((th, tw, 3), dtype=np.float32) if do_photo_tile else None
+        tile_az = np.full((th, tw), -1e9, dtype=np.float32) if do_photo_tile else None
+
+        px_loc = (pad_x + np.clip(s_all, 0.0, 1.0) * inner_w).astype(np.float32)
+        py_loc = (pad_y + (1.0 - np.clip(t_all, 0.0, 1.0)) * inner_h).astype(np.float32)
+
+        for fi in slot_face_ids:
+            i0, i1, i2 = int(faces[fi, 0]), int(faces[fi, 1]), int(faces[fi, 2])
+            _rasterize_tri_zbuf(
+                tile_c,
+                tile_z,
+                px_loc[i0],
+                py_loc[i0],
+                float(d_all[i0]),
+                vrgb[i0],
+                px_loc[i1],
+                py_loc[i1],
+                float(d_all[i1]),
+                vrgb[i1],
+                px_loc[i2],
+                py_loc[i2],
+                float(d_all[i2]),
+                vrgb[i2],
+            )
+            if tile_aux is not None and tile_az is not None:
+                # Track exact (u_mesh, w_mesh, vertex_normal.z) across the front tile
+                a0 = np.array([s_all[i0], 1.0 - t_all[i0], vnorm[i0, 2]], dtype=np.float32)
+                a1 = np.array([s_all[i1], 1.0 - t_all[i1], vnorm[i1, 2]], dtype=np.float32)
+                a2 = np.array([s_all[i2], 1.0 - t_all[i2], vnorm[i2, 2]], dtype=np.float32)
+                _rasterize_tri_zbuf(
+                    tile_aux,
+                    tile_az,
+                    px_loc[i0],
+                    py_loc[i0],
+                    float(d_all[i0]),
+                    a0,
+                    px_loc[i1],
+                    py_loc[i1],
+                    float(d_all[i1]),
+                    a1,
+                    px_loc[i2],
+                    py_loc[i2],
+                    float(d_all[i2]),
+                    a2,
+                )
+
+        valid = tile_z > -1e8
+        if do_photo_tile and tile_aux is not None and crop_rgb is not None and crop_conf is not None:
+            ch, cw, _ = crop_rgb.shape
+            u_al = 0.5 + (tile_aux[..., 0] - 0.5) * sc + dx
+            w_al = 0.5 + (tile_aux[..., 1] - 0.5) * sc + dy
+            inb = (u_al >= 0.0) & (u_al <= 1.0) & (w_al >= 0.0) & (w_al <= 1.0)
+            su = np.clip(np.round(u_al * (cw - 1)).astype(np.int32), 0, cw - 1)
+            sw = np.clip(np.round(w_al * (ch - 1)).astype(np.int32), 0, ch - 1)
+            proj_rgb = crop_rgb[sw, su]
+            m_conf = np.where(inb, crop_conf[sw, su], 0.0)
+            nz_w = np.clip((tile_aux[..., 2] - 0.16) / 0.28, 0.0, 1.0)
+            blend = (m_conf * nz_w)[..., None]
+            tile_c[valid] = tile_c[valid] * (1.0 - blend[valid]) + proj_rgb[valid] * blend[valid]
+
+        # Dilate inside THIS tile only so seams never bleed across neighboring tiles
+        tile_u8 = np.clip(np.round(tile_c), 0, 255).astype(np.uint8)
+        if np.any(valid):
+            if not np.all(valid):
+                _, idx = ndimage.distance_transform_edt(~valid, return_indices=True)
+                tile_u8 = tile_u8[idx[0], idx[1]]
+        else:
+            tile_u8[...] = 128
+        atlas[y0:y1, x0:x1] = tile_u8
+
+    atlas_img = Image.fromarray(atlas, mode="RGB")
+
+    # Weld vertices sharing quantized position and tile slot so GLB stays compact
+    key_pos = np.round(tri_verts * 1e5).astype(np.int64)
+    keys = np.hstack([key_pos, tri_slot[:, None].astype(np.int64)])
+    contig = np.ascontiguousarray(keys)
+    dt = np.dtype((np.void, contig.dtype.itemsize * contig.shape[1]))
+    _, unique_idx, inv_idx = np.unique(contig.view(dt), return_index=True, return_inverse=True)
+
+    welded_verts = tri_verts[unique_idx]
+    welded_uv = uv[unique_idx]
+    welded_normals = vnorm[tri_orig_idx[unique_idx]]
+    welded_faces = inv_idx.reshape(-1, 3).astype(np.int64)
+
+    material = PBRMaterial(
+        name="Light3D_Material",
+        baseColorTexture=atlas_img,
+        metallicFactor=0.06,
+        roughnessFactor=0.66,
+    )
+    visual = TextureVisuals(uv=welded_uv, image=atlas_img, material=material)
+    tex_mesh = trimesh.Trimesh(
+        vertices=welded_verts,
+        faces=welded_faces,
+        vertex_normals=welded_normals,
+        visual=visual,
+        process=False,
+    )
+    return tex_mesh, atlas_img
+
+
 def _export_obj_with_mtl(mesh: trimesh.Trimesh, obj_path: Path, texture_img: Image.Image | None, tex_name: str = "albedo.png") -> None:
     """Export clean OBJ (with optional MTL + albedo texture) compatible with Blender/Unity/Godot."""
     mtl_path = obj_path.with_suffix(".mtl")
@@ -497,7 +847,7 @@ def optimize_and_export(
     texture_img: Image.Image | None = None
     export_mesh = mesh
     uv_mode = "vertex_color"
-    if options.bake_texture and raw.projection_mode in ("dual_planar", "box_atlas"):
+    if options.bake_texture and raw.projection_mode in ("dual_planar", "hybrid_front", "box_atlas"):
         progress("texture", 92.0, f"Baking {options.texture_size}px game-ready UV albedo atlas…")
         if raw.projection_mode == "dual_planar":
             export_mesh, texture_img = _apply_dual_planar_uv_and_texture(
@@ -507,6 +857,13 @@ def optimize_and_export(
                 relief_mode=options.relief_mode,
             )
             uv_mode = "dual_planar_atlas"
+        elif raw.projection_mode == "hybrid_front":
+            export_mesh, texture_img = _apply_hybrid_front_uv_and_texture(
+                mesh,
+                image=image,
+                texture_size=options.texture_size,
+            )
+            uv_mode = "hybrid_front_atlas"
         else:
             export_mesh, texture_img = _apply_box_atlas_uv_and_texture(
                 mesh,
@@ -546,9 +903,20 @@ def optimize_and_export(
         texture_img.save(tex_path, optimize=True)
         files["texture"] = tex_path.name
 
-    # Primary GLB export (embedded texture or vertex colors)
+    # Primary GLB export (embedded sRGB texture OR linear COLOR_0 vertex colors per glTF 2.0 spec)
     glb_path = asset_dir / "model.glb"
-    glb_bytes = export_mesh.export(file_type="glb")
+    glb_mesh = export_mesh
+    if (
+        texture_img is None
+        and raw.metadata.get("vertex_color_space") == "srgb_requires_gltf_linear"
+        and hasattr(export_mesh.visual, "vertex_colors")
+        and export_mesh.visual.vertex_colors is not None
+    ):
+        glb_mesh = export_mesh.copy()
+        vc = np.asarray(glb_mesh.visual.vertex_colors).copy()
+        vc[:, :3] = _srgb_to_linear_u8(vc[:, :3])
+        glb_mesh.visual.vertex_colors = vc
+    glb_bytes = glb_mesh.export(file_type="glb", include_normals=True)
     glb_path.write_bytes(glb_bytes)
     files["glb"] = glb_path.name
 

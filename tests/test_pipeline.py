@@ -178,3 +178,57 @@ def test_directml_error_detection_and_cpu_override():
     assert providers == ["CPUExecutionProvider"]
 
 
+def test_hybrid_front_uv_and_vertex_color_space(tmp_path: Path):
+    import threading
+    from backend.engines.base import RawMeshResult
+
+    prep = preprocess_image(SAMPLES_DIR / "sun_shield.png", bg_mode="smart_cutout", output_size=256)
+    # Create a closed box mesh facing +Z with mid-gray sRGB vertex colors (188 ≈ 0.5 linear)
+    box = trimesh.creation.box(extents=[0.6, 0.9, 0.2])
+    box.visual.vertex_colors = np.tile(np.array([188, 128, 64, 255], dtype=np.uint8), (len(box.vertices), 1))
+
+    # 1. Textured hybrid_front export
+    opts_tex = GenerationOptions(
+        engine_id="triposr_onnx",
+        preset_id="low_mem",
+        target_triangles=0,
+        smooth_iterations=0,
+        bake_texture=True,
+        texture_size=512,
+    )
+    raw_tex = RawMeshResult(
+        mesh=box.copy(),
+        engine_id="triposr_onnx",
+        projection_mode="hybrid_front",
+        metadata={"vertex_color_space": "srgb_requires_gltf_linear"},
+    )
+    bundle_tex = optimize_and_export(raw_tex, prep, opts_tex, tmp_path / "hyb", lambda s, p, m: None)
+    assert bundle_tex.report["uv_mode"] == "hybrid_front_atlas"
+    assert bundle_tex.report["has_texture"] is True
+    atlas = Image.open(tmp_path / "hyb" / "albedo.png")
+    assert atlas.size == (512, 512)
+    # Ensure top-left (+Z front) tile has rich color detail from the sun shield rather than flat gray
+    tl = np.asarray(atlas)[:256, :256]
+    assert float(np.std(tl)) > 20.0
+    loaded = trimesh.load(str(tmp_path / "hyb" / "model.glb"), force="mesh")
+    assert loaded.faces.shape[0] == len(box.faces)
+
+    # 2. Vertex-color-only fallback must keep sRGB in PLY and write darker linear RGB into glTF COLOR_0
+    opts_vc = GenerationOptions(
+        engine_id="triposr_onnx",
+        preset_id="low_mem",
+        target_triangles=0,
+        smooth_iterations=0,
+        bake_texture=False,
+    )
+    raw_vc = RawMeshResult(
+        mesh=box.copy(),
+        engine_id="triposr_onnx",
+        projection_mode="vertex_only",
+        metadata={"vertex_color_space": "srgb_requires_gltf_linear"},
+    )
+    bundle_vc = optimize_and_export(raw_vc, prep, opts_vc, tmp_path / "vc", lambda s, p, m: None)
+    assert bundle_vc.report["uv_mode"] == "vertex_color"
+    ply_mesh = trimesh.load(str(tmp_path / "vc" / "model.ply"), process=False)
+    assert int(np.mean(np.asarray(ply_mesh.visual.vertex_colors)[:, 0])) == 188
+    assert (tmp_path / "vc" / "model.glb").stat().st_size > 200

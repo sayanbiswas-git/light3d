@@ -89,37 +89,32 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
     ),
     "triposr_onnx": ModelSpec(
         id="triposr_onnx",
-        name="TripoSR (ONNX · DirectML/CPU)",
+        name="TripoSR INT8 (ONNX · GPU/CPU)",
         category="image_to_3d",
         license="MIT",
-        size_label="3.35 GB (FP32) / ~1.7 GB (FP16)",
-        total_bytes=3_351_000_000,
-        ram_hint="~3.8 GB peak (early unload)",
-        vram_hint="~2.2–3.5 GB (FP16 recommended)",
-        description="Full 360° single-image-to-mesh neural reconstruction (ungated MIT mirror). Splits triplane encoder and NeRF MLP for low-VRAM chunking.",
-        source_repo="Heliosoph/triposr-onnx",
+        size_label="485 MB (INT8 Q8)",
+        total_bytes=484_845_236,
+        ram_hint="~1.5–1.9 GB peak",
+        vram_hint="~0.9–1.5 GB (4GB safe)",
+        description="Full 360° single-image-to-mesh neural model (MIT, block-32 INT8 weight-only, 99.1% occupancy fidelity). No GridSample op inside ONNX for smooth AMD DirectML GPU execution.",
+        source_repo="cgb/triposr-onnx-webgpu",
         recommended_for_low_end=True,
         local_dir_name="triposr_onnx",
         files=(
             ModelFileSpec(
-                filename="config.yaml",
-                url="https://huggingface.co/Heliosoph/triposr-onnx/resolve/main/config.yaml",
-                expected_bytes=987,
+                filename="decoder.onnx",
+                url="https://huggingface.co/cgb/triposr-onnx-webgpu/resolve/main/decoder.onnx",
+                expected_bytes=173_796,
             ),
             ModelFileSpec(
-                filename="nerf.onnx",
-                url="https://huggingface.co/Heliosoph/triposr-onnx/resolve/main/nerf.onnx",
-                expected_bytes=185_000,
+                filename="triplane_q8.onnx",
+                url="https://huggingface.co/cgb/triposr-onnx-webgpu/resolve/main/triplane_q8.onnx",
+                expected_bytes=885_712,
             ),
             ModelFileSpec(
-                filename="triplane.onnx",
-                url="https://huggingface.co/Heliosoph/triposr-onnx/resolve/main/triplane.onnx",
-                expected_bytes=960_000,
-            ),
-            ModelFileSpec(
-                filename="triplane.onnx_data",
-                url="https://huggingface.co/Heliosoph/triposr-onnx/resolve/main/triplane.onnx_data",
-                expected_bytes=3_350_000_000,
+                filename="triplane_q8.onnx.data",
+                url="https://huggingface.co/cgb/triposr-onnx-webgpu/resolve/main/triplane_q8.onnx.data",
+                expected_bytes=483_785_728,
             ),
         ),
     ),
@@ -204,12 +199,29 @@ class ModelManager:
             return self.find_gguf_file() is not None
         if not d.exists():
             return False
-        # TripoSR supports FP16 optimized pair as well
+        # TripoSR supports Q8 INT8 (485 MB, preferred), legacy FP16, and legacy FP32 pairs
         if model_id == "triposr_onnx":
+            has_q8 = (
+                (d / "triplane_q8.onnx").exists()
+                and (d / "triplane_q8.onnx.data").exists()
+                and (d / "decoder.onnx").exists()
+            )
             has_fp16 = (d / "triplane_fp16.onnx").exists() and (d / "nerf.onnx").exists()
-            has_fp32 = all((d / f.filename).exists() and (d / f.filename).stat().st_size > 0 for f in spec.files)
-            return has_fp16 or has_fp32
+            has_fp32 = (
+                (d / "triplane.onnx").exists()
+                and (d / "triplane.onnx_data").exists()
+                and (d / "nerf.onnx").exists()
+            )
+            return has_q8 or has_fp16 or has_fp32
         return all((d / f.filename).exists() and (d / f.filename).stat().st_size > 0 for f in spec.files)
+
+    def has_q8_triposr(self) -> bool:
+        d = self.model_path("triposr_onnx")
+        return (
+            (d / "triplane_q8.onnx").exists()
+            and (d / "triplane_q8.onnx.data").exists()
+            and (d / "decoder.onnx").exists()
+        )
 
     def has_fp16_triposr(self) -> bool:
         d = self.model_path("triposr_onnx")
@@ -255,6 +267,7 @@ class ModelManager:
                 "download": dl_map.get(spec.id, {"model_id": spec.id, "status": "idle", "progress": 0.0}),
             }
             if spec.id == "triposr_onnx":
+                item["has_q8"] = self.has_q8_triposr()
                 item["has_fp16"] = self.has_fp16_triposr()
             if spec.id == "triposr_gguf":
                 gguf = self.find_gguf_file()

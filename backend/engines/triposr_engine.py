@@ -1,10 +1,16 @@
 """TripoSR-ONNX full 360° single-image-to-mesh engine.
 
-Uses the ungated MIT-licensed two-graph ONNX export (`Heliosoph/triposr-onnx`):
-  1. `triplane.onnx` (or `triplane_fp16.onnx`): 512x512 RGB -> [1, 3, C, 64, 64] triplane
-  2. Immediately unloads `triplane_sess` to reclaim ~1.7-3.1 GB VRAM/RAM (crucial for 4GB VRAM!)
-  3. `nerf.onnx` (~180 KB): chunked 3D query grid -> density -> marching cubes
-  4. Queries `nerf.onnx` solely at extracted vertex positions for per-vertex RGB colors
+Supports TWO local ONNX variants automatically:
+  1. Preferred (lightweight, GPU-friendly): `cgb/triposr-onnx-webgpu` (MIT)
+     - `triplane_q8.onnx` + `triplane_q8.onnx.data` (485 MB, block-32 INT8)
+     - `decoder.onnx` (0.17 MB FP32, NO GridSample op -> avoids DirectML TDR hangs!)
+     - Host-side vectorized bilinear triplane sampling (align_corners=False)
+  2. Legacy fallback: `Heliosoph/triposr-onnx` (`triplane.onnx`/`triplane_fp16.onnx` + `nerf.onnx`)
+
+Also fixes the canonical TripoSR coordinate frame:
+  - Grid indexed strictly as (x, y, z) (`axis0=x, axis1=y, axis2=z`)
+  - Proper rotation to glTF Y-up facing +Z: (x', y', z') = (y, z, x), det = +1
+  - Clean `COLOR_0` vertex colors (zero blurry splat UV artifacts)
 """
 
 from __future__ import annotations
@@ -24,7 +30,7 @@ from backend.engines.base import (
     ReconstructionEngine,
     check_cancelled,
 )
-from backend.hardware import HardwarePreset, build_session_options, reclaim_memory
+from backend.hardware import HardwarePreset, reclaim_memory, run_with_provider_fallback
 from backend.models import ModelManager
 from backend.preprocess import PreprocessedImage
 
@@ -45,28 +51,65 @@ def _load_render_radius(config_path: Path) -> float:
     return 0.87
 
 
+def _sample_plane_bilinear(plane: np.ndarray, u: np.ndarray, v: np.ndarray) -> np.ndarray:
+    """PyTorch grid_sample(..., align_corners=False) bilinear interpolation on CPU.
+
+    plane: (C, H, W) float32
+    u, v:  (N,) float32 in [-1, 1] (u=col, v=row)
+    """
+    _, h, w = plane.shape
+    px = np.clip((u + 1.0) * 0.5 * w - 0.5, 0.0, w - 1.0)
+    py = np.clip((v + 1.0) * 0.5 * h - 0.5, 0.0, h - 1.0)
+    x0 = np.floor(px).astype(np.int32)
+    y0 = np.floor(py).astype(np.int32)
+    x1 = np.minimum(x0 + 1, w - 1)
+    y1 = np.minimum(y0 + 1, h - 1)
+    wx = (px - x0).astype(np.float32)
+    wy = (py - y0).astype(np.float32)
+
+    v00 = plane[:, y0, x0]
+    v01 = plane[:, y0, x1]
+    v10 = plane[:, y1, x0]
+    v11 = plane[:, y1, x1]
+    top = v00 * (1.0 - wx) + v01 * wx
+    bot = v10 * (1.0 - wx) + v11 * wx
+    return (top * (1.0 - wy) + bot * wy).T  # (N, C)
+
+
+def _sample_triplane_features(triplane: np.ndarray, xyz: np.ndarray, radius: float) -> np.ndarray:
+    """Sample TripoSR canonical (x, y), (x, z), (y, z) planes -> (N, 120) float32."""
+    p = xyz / radius
+    f_xy = _sample_plane_bilinear(triplane[0], p[:, 0], p[:, 1])
+    f_xz = _sample_plane_bilinear(triplane[1], p[:, 0], p[:, 2])
+    f_yz = _sample_plane_bilinear(triplane[2], p[:, 1], p[:, 2])
+    return np.concatenate([f_xy, f_xz, f_yz], axis=-1).astype(np.float32)
+
+
 class TripoSROnnxEngine(ReconstructionEngine):
     id = "triposr_onnx"
-    name = "TripoSR (ONNX)"
-    tagline = "Full 360° Neural · DirectML/CPU"
+    name = "TripoSR INT8 (ONNX)"
+    tagline = "485 MB · Full 360° Neural"
     description = (
-        "MIT-licensed feedforward 3D reconstruction that infers full front, side, and back geometry "
-        "from a single image. Engineered with early encoder unloading and chunked NeRF queries "
-        "to stay inside 4GB VRAM / 8GB RAM budgets."
+        "Lightweight MIT-licensed 360° single-image-to-mesh neural model. Uses the 485 MB "
+        "block-32 INT8 encoder (99.1% fidelity vs FP32) and GridSample-free decoder for low "
+        "RAM/VRAM usage on AMD DirectML GPUs and CPUs."
     )
     requires_model = "triposr_onnx"
     supports_360_hallucination = True
-    vram_hint = "~2.2 GB (FP16) / ~3.5 GB (FP32)"
-    speed_hint = "~12–45 sec"
+    vram_hint = "~0.9–1.5 GB"
+    speed_hint = "~12–28 sec"
 
     def __init__(self, model_manager: ModelManager):
         self.model_manager = model_manager
 
     def is_available(self) -> tuple[bool, str]:
         if self.model_manager.is_installed(self.requires_model):
-            tag = "FP16 optimized" if self.model_manager.has_fp16_triposr() else "FP32"
-            return True, f"Installed ({tag}) · Ready offline"
-        return False, "Model not downloaded (3.35 GB)"
+            if self.model_manager.has_q8_triposr():
+                return True, "INT8 Q8 (485 MB) · Ready offline"
+            if self.model_manager.has_fp16_triposr():
+                return True, "Legacy FP16 · Ready offline"
+            return True, "Legacy FP32 · Ready offline"
+        return False, "Model not downloaded (485 MB)"
 
     def reconstruct(
         self,
@@ -76,137 +119,149 @@ class TripoSROnnxEngine(ReconstructionEngine):
         progress: ProgressCallback,
         cancel_event: threading.Event,
     ) -> RawMeshResult:
-        import onnxruntime as ort
-
         model_dir = self.model_manager.model_path(self.requires_model)
-        nerf_path = model_dir / "nerf_fp16.onnx" if (preset.prefer_fp16 and (model_dir / "nerf_fp16.onnx").exists()) else model_dir / "nerf.onnx"
-        if preset.prefer_fp16 and (model_dir / "triplane_fp16.onnx").exists():
+        use_q8 = self.model_manager.has_q8_triposr()
+
+        if use_q8:
+            triplane_path = model_dir / "triplane_q8.onnx"
+            decoder_path = model_dir / "decoder.onnx"
+            weights_precision = "int8_q8"
+        elif preset.prefer_fp16 and (model_dir / "triplane_fp16.onnx").exists():
             triplane_path = model_dir / "triplane_fp16.onnx"
+            decoder_path = model_dir / "nerf_fp16.onnx" if (model_dir / "nerf_fp16.onnx").exists() else model_dir / "nerf.onnx"
             weights_precision = "fp16"
         else:
             triplane_path = model_dir / "triplane.onnx"
+            decoder_path = model_dir / "nerf.onnx"
             weights_precision = "fp32"
 
-        if not triplane_path.exists() or not nerf_path.exists():
+        if not triplane_path.exists() or not decoder_path.exists():
             raise FileNotFoundError(
-                "TripoSR-ONNX weights are not installed. Open Models Manager to download them."
+                "TripoSR-ONNX weights are not installed. Open Models Manager to download the 485 MB INT8 model."
             )
 
         t0 = time.monotonic()
         radius = _load_render_radius(model_dir / "config.yaml")
-        grid_res = int(np.clip(options.grid_resolution or preset.mc_resolution, 96, 288))
+        grid_res = int(np.clip(options.grid_resolution or preset.mc_resolution, 96, 256))
         chunk_size = int(max(4096, preset.nerf_chunk_size))
 
-        # Step 1: Triplane encoding (512x512 RGB normalized [0, 1])
-        progress("inference", 18.0, f"Loading TripoSR encoder ({weights_precision.upper()})…")
+        # Step 1: Encode 512x512 RGB (composited on mid-gray #808080) -> [1, 3, 40, 64, 64]
+        progress("inference", 16.0, f"Loading TripoSR encoder ({weights_precision.upper()})…")
         check_cancelled(cancel_event)
 
-        arr = image.rgb_on_gray.astype(np.float32) / 255.0
-        inp = arr.transpose(2, 0, 1)[None, ...].astype(np.float32)
+        arr = (image.rgb_on_gray.astype(np.float32) / 255.0).transpose(2, 0, 1)[None, ...].astype(np.float32)
 
-        from backend.hardware import run_with_provider_fallback
-
-        def _run_triplane(sess, active_prov):
-            progress("inference", 28.0, f"Encoding image to 3D triplane ({active_prov})…")
+        def _run_encoder(sess, active_prov):
+            progress("inference", 26.0, f"Encoding image to 3D triplane ({active_prov})…")
             check_cancelled(cancel_event)
             in_name = sess.get_inputs()[0].name
-            return sess.run(None, {in_name: inp})[0].astype(np.float32)
+            return sess.run(None, {in_name: arr})[0].astype(np.float32)
 
-        triplane, used_provider = run_with_provider_fallback(
+        triplane_batch, used_provider = run_with_provider_fallback(
             triplane_path,
             preset,
             options.provider_override,
-            _run_triplane,
-            on_fallback=lambda _err: progress("inference", 24.0, "DirectML GPU reset on encoder — retrying on CPU…"),
+            _run_encoder,
+            on_fallback=lambda _err: progress("inference", 22.0, "DirectML GPU reset on encoder — retrying on CPU…"),
         )
+        triplane = triplane_batch[0]  # (3, 40, 64, 64)
 
-        # Step 2: Load tiny nerf.onnx (~180 KB) and evaluate 3D density grid in low-memory chunks
-        progress("inference", 40.0, f"Sampling {grid_res}³ neural density field (chunk {chunk_size:,})…")
+        # Step 2: Evaluate 3D density grid in exact (x, y, z) indexing order
+        progress("inference", 42.0, f"Sampling {grid_res}³ density field (chunk {chunk_size:,})…")
         check_cancelled(cancel_event)
 
         coords = np.linspace(-radius, radius, grid_res, dtype=np.float32)
-        total_pts = grid_res * grid_res * grid_res
-        x_grid, y_grid = np.meshgrid(coords, coords, indexing="ij")
-        xy_flat = np.stack([x_grid, y_grid], axis=-1).reshape(-1, 2)  # (R^2, 2)
-        pts_per_slice = xy_flat.shape[0]
+        gy, gz = np.meshgrid(coords, coords, indexing="ij")
+        yz_flat = np.stack([gy, gz], axis=-1).reshape(-1, 2)  # (R^2, 2)
+        pts_per_slice = yz_flat.shape[0]
 
-        def _run_nerf_pipeline(nerf_sess, nerf_prov):
-            densities = np.empty(total_pts, dtype=np.float32)
-            write_idx = 0
-            for zi, z_val in enumerate(coords):
+        def _run_decoder_pipeline(dec_sess, dec_prov):
+            density_grid = np.empty((grid_res, grid_res, grid_res), dtype=np.float32)
+            for xi, x_val in enumerate(coords):
                 check_cancelled(cancel_event)
                 slice_xyz = np.empty((pts_per_slice, 3), dtype=np.float32)
-                slice_xyz[:, :2] = xy_flat
-                slice_xyz[:, 2] = z_val
+                slice_xyz[:, 0] = x_val
+                slice_xyz[:, 1:] = yz_flat
 
+                d_slice = np.empty(pts_per_slice, dtype=np.float32)
                 for start in range(0, pts_per_slice, chunk_size):
                     sub = slice_xyz[start : start + chunk_size]
-                    d_out = nerf_sess.run(None, {"triplane": triplane, "xyz": sub})[0]
-                    densities[write_idx : write_idx + sub.shape[0]] = np.asarray(d_out, dtype=np.float32).reshape(-1)
-                    write_idx += sub.shape[0]
+                    if use_q8:
+                        feat = _sample_triplane_features(triplane, sub, radius)
+                        d_out = dec_sess.run(None, {"features": feat})[0]
+                    else:
+                        d_out = dec_sess.run(None, {"triplane": triplane_batch, "xyz": sub})[0]
+                    d_slice[start : start + sub.shape[0]] = np.asarray(d_out, dtype=np.float32).reshape(-1)
+                density_grid[xi] = d_slice.reshape(grid_res, grid_res)
 
-                if zi % max(1, grid_res // 24) == 0:
-                    frac = (zi + 1) / grid_res
-                    progress("inference", 40.0 + frac * 34.0, f"Sampling density slices ({zi + 1}/{grid_res}, {nerf_prov})…")
+                if xi % max(1, grid_res // 24) == 0:
+                    frac = (xi + 1) / grid_res
+                    progress("inference", 42.0 + frac * 34.0, f"Sampling density slices ({xi + 1}/{grid_res}, {dec_prov})…")
 
-            density_grid = densities.reshape(grid_res, grid_res, grid_res)
-            del densities
-
-            # Adaptive fallback if threshold misses surface (some ONNX exports output activated sigma vs raw)
+            # Adaptive fallback only if user threshold completely misses density range
             dmin, dmax = float(np.min(density_grid)), float(np.max(density_grid))
             level = float(options.mc_threshold)
             if not (dmin < level < dmax):
                 level = dmin + (dmax - dmin) * 0.25 if dmax > dmin else 0.0
 
-            progress("extract", 76.0, "Extracting 3D mesh (Marching Cubes)…")
+            progress("extract", 77.0, "Extracting 3D mesh (Marching Cubes)…")
             check_cancelled(cancel_event)
+            # density_grid has axis0=x, axis1=y, axis2=z -> verts_vox is exact (x, y, z)!
             verts_vox, faces, _, _ = marching_cubes(density_grid, level=level, allow_degenerate=False)
             del density_grid
 
-            # Convert voxel coords -> radius-normalized world coords
-            verts_norm = ((verts_vox / max(grid_res - 1, 1)) * 2.0 - 1.0) * radius
+            verts_xyz = ((verts_vox / max(grid_res - 1, 1)) * 2.0 - 1.0) * radius
 
-            # Step 3: Query vertex colors only at extracted surface vertices
-            progress("extract", 84.0, f"Sampling per-vertex colors ({len(verts_norm):,} verts)…")
-            colors = np.zeros((len(verts_norm), 3), dtype=np.float32)
-            for start in range(0, len(verts_norm), chunk_size):
+            # Step 3: Query exact per-vertex RGB colors at the surface vertices only
+            progress("extract", 84.0, f"Sampling per-vertex colors ({len(verts_xyz):,} verts)…")
+            colors = np.zeros((len(verts_xyz), 3), dtype=np.float32)
+            for start in range(0, len(verts_xyz), chunk_size):
                 check_cancelled(cancel_event)
-                sub = verts_norm[start : start + chunk_size].astype(np.float32)
-                c_out = nerf_sess.run(None, {"triplane": triplane, "xyz": sub})[1]
+                sub = verts_xyz[start : start + chunk_size].astype(np.float32)
+                if use_q8:
+                    feat = _sample_triplane_features(triplane, sub, radius)
+                    c_out = dec_sess.run(None, {"features": feat})[1]
+                else:
+                    c_out = dec_sess.run(None, {"triplane": triplane_batch, "xyz": sub})[1]
                 c_arr = np.asarray(c_out, dtype=np.float32).reshape(sub.shape[0], -1)[:, :3]
                 colors[start : start + sub.shape[0]] = c_arr
-            return verts_norm, faces, colors, level
+            return verts_xyz, faces, colors, level
 
         try:
-            # Prefer CPU for tiny chunked grid_sample loop on 4GB Safe preset to avoid DML TDR resets
-            nerf_pref = "CPUExecutionProvider" if preset.id == "low_mem" and not options.provider_override else options.provider_override
-            (verts_norm, faces, colors, level), nerf_provider = run_with_provider_fallback(
-                nerf_path,
+            # Q8 decoder has no GridSample op, making it fast and rock-solid on CPU (0 VRAM!) or GPU
+            dec_pref = "CPUExecutionProvider" if (use_q8 or preset.id == "low_mem") and not options.provider_override else options.provider_override
+            (verts_xyz, faces, colors, level), dec_provider = run_with_provider_fallback(
+                decoder_path,
                 preset,
-                nerf_pref,
-                _run_nerf_pipeline,
-                on_fallback=lambda _err: progress("inference", 40.0, "DirectML GPU reset on NeRF — retrying on CPU…"),
+                dec_pref,
+                _run_decoder_pipeline,
+                on_fallback=lambda _err: progress("inference", 42.0, "DirectML GPU reset on decoder — retrying on CPU…"),
             )
-            used_provider = f"{used_provider}+{nerf_provider}" if nerf_provider != used_provider else used_provider
+            used_provider = f"{used_provider}+{dec_provider}" if dec_provider != used_provider else used_provider
         finally:
+            del triplane_batch
             del triplane
             reclaim_memory()
 
-        # Normalize colors if logits/out-of-range
+        # Legacy raw-logit guard (Q8 decoder already folds sigmoid)
         if float(np.max(colors)) > 1.5 or float(np.min(colors)) < -0.1:
             colors = 1.0 / (1.0 + np.exp(-np.clip(colors, -15.0, 15.0)))
-        rgb_u8 = np.clip(colors * 255.0, 0, 255).astype(np.uint8)
+        colors = np.clip(colors, 0.0, 1.0)
+        # glTF 2.0 COLOR_0 is strictly linear RGB; TripoSR outputs sRGB.
+        colors_lin = np.where(colors <= 0.04045, colors / 12.92, np.power((colors + 0.055) / 1.055, 2.4))
+        rgb_u8 = np.clip(colors_lin * 255.0, 0, 255).astype(np.uint8)
         rgba_u8 = np.concatenate([rgb_u8, np.full((len(rgb_u8), 1), 255, dtype=np.uint8)], axis=1)
 
-        # Convert TripoSR Z-up convention -> glTF Y-up facing +Z
-        # x' = x, y' = z, z' = -y
-        verts_yup = np.column_stack([verts_norm[:, 0], verts_norm[:, 2], -verts_norm[:, 1]])
+        # Canonical TripoSR frame: +Z is UP, +X is FRONT, +Y is RIGHT.
+        # Proper rotation (det = +1) to glTF Y-up facing +Z: (x', y', z') = (y, z, x)
+        verts_yup = np.column_stack([verts_xyz[:, 1], verts_xyz[:, 2], verts_xyz[:, 0]])
         mesh = trimesh.Trimesh(vertices=verts_yup, faces=faces, vertex_colors=rgba_u8, process=True)
 
+        # Use crisp COLOR_0 vertex colors directly (no blurry low-res splat UV artifacts)
         return RawMeshResult(
             mesh=mesh,
             engine_id=self.id,
-            projection_mode="box_atlas",
+            projection_mode="vertex_only",
             metadata={
                 "provider": used_provider,
                 "weights_precision": weights_precision,

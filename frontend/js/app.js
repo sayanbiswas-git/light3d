@@ -523,11 +523,13 @@ function renderModelsList() {
         ? '<span class="badge-ok">DETECTED</span>'
         : '<span class="model-badges">Manual setup</span>';
     } else if (m.installed) {
-      const optBtn = m.id === 'triposr_onnx' && !m.has_fp16
+      const isLegacyTripo = m.id === 'triposr_onnx' && !m.has_q8;
+      const optBtn = isLegacyTripo && !m.has_fp16
         ? `<button type="button" class="mini-btn" data-opt-fp16="1">Convert FP16</button>`
         : '';
+      const badgeLabel = m.has_q8 ? 'INT8 Q8 READY' : (m.has_fp16 ? 'FP16 READY' : (isLegacyTripo ? 'LEGACY 3.35GB' : 'INSTALLED'));
       actionHtml = `
-        <span class="badge-ok">${m.has_fp16 ? 'FP16 READY' : 'INSTALLED'}</span>
+        <span class="badge-ok">${badgeLabel}</span>
         ${optBtn}
         <button type="button" class="mini-btn" data-del="${m.id}">Delete</button>
       `;

@@ -17,7 +17,7 @@ Engineered specifically to run comfortably on modest laptops such as:
   | --- | --- | --- | --- |
   | **Instant Sculpt 3D** *(built-in)* | **0 MB** | <120 MB CPU | Watertight organic volume + luminance relief embossing in ~1–2s |
   | **Depth Anything V2 Small (INT8)** | **27 MB** | ~250 MB | Quantized neural monocular depth → smooth watertight 3D shell |
-  | **TripoSR (ONNX · DirectML/CPU)** | 3.35 GB FP32 / ~1.7 GB FP16 | ~2.2–3.5 GB | Full 360° neural image-to-mesh (hallucinates sides & back!) |
+  | **TripoSR INT8 (ONNX · GPU/CPU)** | **485 MB** | **~1.5–1.9 GB** | Full 360° neural image-to-mesh (block-32 INT8, 99.1% fidelity, no `GridSample` op) |
   | **TripoSR GGUF (via `lux3d-cli`)** | 325–419 MB | ~0.9–1.4 GB | Optional ultra-compact Q6_K / Q8_0 quantized Vulkan/CPU plugin |
 - **DirectML Acceleration on AMD GPUs:** Uses `onnxruntime-directml` (DirectX 12) so AMD Radeon RX 6500M runs GPU-accelerated inference natively on Windows 11 without CUDA or ROCm.
 - **4GB VRAM / 8GB RAM Memory Guard:**

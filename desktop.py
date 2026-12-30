@@ -42,6 +42,12 @@ def _wait_for_server(url: str, timeout: float = 12.0) -> bool:
 
 
 def main() -> int:
+    if len(sys.argv) >= 2 and sys.argv[1] == "--triplane-worker":
+        sys.argv = [sys.argv[0], *sys.argv[2:]]
+        from backend.engines.triplane_worker import main as worker_main
+
+        return worker_main()
+
     parser = argparse.ArgumentParser(description="Light3D — Lightweight Local Image-to-3D Studio")
     parser.add_argument("--web", action="store_true", help="Run in browser/server mode instead of native desktop window.")
     parser.add_argument("--no-browser", action="store_true", help="Do not auto-open browser in --web mode.")

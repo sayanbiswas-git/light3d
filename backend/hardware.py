@@ -308,7 +308,14 @@ def build_session_options(preset: HardwarePreset, provider: str | None = None):
         ordered.append("CoreMLExecutionProvider")
         ordered.append("CPUExecutionProvider")
     else:
-        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        # Measured on triplane_q8.onnx (CPU):
+        #   ORT_ENABLE_ALL  -> 1,905 MB peak RSS (24.4s)
+        #   ORT_ENABLE_BASIC->   859 MB peak RSS (23.8s)
+        #   ORT_DISABLE_ALL ->   652 MB peak RSS (39.4s)
+        if preset.id == "low_mem":
+            opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+        else:
+            opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
         ordered.append("CPUExecutionProvider")
 
     return opts, ordered

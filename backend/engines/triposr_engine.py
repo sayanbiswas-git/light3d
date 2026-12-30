@@ -85,6 +85,115 @@ def _sample_triplane_features(triplane: np.ndarray, xyz: np.ndarray, radius: flo
     return np.concatenate([f_xy, f_xz, f_yz], axis=-1).astype(np.float32)
 
 
+def _encode_triplane_isolated(
+    triplane_path: Path,
+    arr: np.ndarray,
+    preset: HardwarePreset,
+    provider_override: str | None,
+    progress: ProgressCallback,
+    cancel_event: threading.Event,
+) -> tuple[np.ndarray, str]:
+    """Run triplane encoding in a short-lived worker process so the OS reclaims all memory."""
+    import subprocess
+    import sys
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="light3d_enc_") as tmp:
+        in_file = Path(tmp) / "input.npy"
+        out_file = Path(tmp) / "triplane.npy"
+        np.save(in_file, arr)
+
+        if getattr(sys, "frozen", False):
+            cmd = [
+                sys.executable,
+                "--triplane-worker",
+                "--model",
+                str(triplane_path),
+                "--input",
+                str(in_file),
+                "--output",
+                str(out_file),
+                "--preset",
+                preset.id,
+                "--provider",
+                provider_override or "",
+            ]
+        else:
+            cmd = [
+                sys.executable,
+                "-m",
+                "backend.engines.triplane_worker",
+                "--model",
+                str(triplane_path),
+                "--input",
+                str(in_file),
+                "--output",
+                str(out_file),
+                "--preset",
+                preset.id,
+                "--provider",
+                provider_override or "",
+            ]
+
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        root_dir = str(Path(__file__).resolve().parent.parent.parent)
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=root_dir,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                creationflags=creation_flags,
+            )
+            used_prov = provider_override or "CPUExecutionProvider"
+            while proc.poll() is None:
+                if cancel_event.is_set():
+                    proc.terminate()
+                    check_cancelled(cancel_event)
+                if proc.stdout:
+                    line = proc.stdout.readline().strip()
+                    if line.startswith("PROVIDER:"):
+                        used_prov = line.split(":", 1)[1]
+                        progress("inference", 24.0, f"Encoding image to 3D triplane ({used_prov})…")
+                    elif line.startswith("FALLBACK:"):
+                        progress("inference", 22.0, "DirectML GPU reset on encoder — retrying on CPU…")
+                    elif line.startswith("DONE:"):
+                        used_prov = line.split(":", 1)[1]
+                else:
+                    time.sleep(0.2)
+
+            # Drain remaining stdout/stderr
+            rem_out, rem_err = proc.communicate(timeout=5)
+            for line in (rem_out or "").splitlines():
+                if line.startswith("DONE:"):
+                    used_prov = line.split(":", 1)[1]
+
+            if proc.returncode == 0 and out_file.exists():
+                triplane = np.load(out_file).astype(np.float32)
+                return triplane, used_prov
+
+            raise RuntimeError((rem_err or "").strip() or f"Encoder worker exited with code {proc.returncode}")
+        except Exception as exc:
+            # Propagate cancellation cleanly; otherwise fall back to in-process execution
+            check_cancelled(cancel_event)
+            progress("inference", 22.0, f"Worker fallback ({str(exc)[:60]})…")
+
+            def _run_encoder(sess, active_prov):
+                progress("inference", 26.0, f"Encoding image to 3D triplane ({active_prov})…")
+                check_cancelled(cancel_event)
+                in_name = sess.get_inputs()[0].name
+                return sess.run(None, {in_name: arr})[0].astype(np.float32)
+
+            return run_with_provider_fallback(
+                triplane_path,
+                preset,
+                provider_override,
+                _run_encoder,
+                on_fallback=lambda _err: progress("inference", 22.0, "DirectML GPU reset on encoder — retrying on CPU…"),
+            )
+
+
 class TripoSROnnxEngine(ReconstructionEngine):
     id = "triposr_onnx"
     name = "TripoSR INT8 (ONNX)"
@@ -146,23 +255,19 @@ class TripoSROnnxEngine(ReconstructionEngine):
         chunk_size = int(max(4096, preset.nerf_chunk_size))
 
         # Step 1: Encode 512x512 RGB (composited on mid-gray #808080) -> [1, 3, 40, 64, 64]
-        progress("inference", 16.0, f"Loading TripoSR encoder ({weights_precision.upper()})…")
+        # Run in an ephemeral worker subprocess so Windows/Linux immediately reclaims
+        # 100% of ONNX Runtime & DirectML memory once the tiny ~1.9 MB triplane is saved.
+        progress("inference", 16.0, f"Encoding image in isolated worker ({weights_precision.upper()})…")
         check_cancelled(cancel_event)
 
         arr = (image.rgb_on_gray.astype(np.float32) / 255.0).transpose(2, 0, 1)[None, ...].astype(np.float32)
-
-        def _run_encoder(sess, active_prov):
-            progress("inference", 26.0, f"Encoding image to 3D triplane ({active_prov})…")
-            check_cancelled(cancel_event)
-            in_name = sess.get_inputs()[0].name
-            return sess.run(None, {in_name: arr})[0].astype(np.float32)
-
-        triplane_batch, used_provider = run_with_provider_fallback(
-            triplane_path,
-            preset,
-            options.provider_override,
-            _run_encoder,
-            on_fallback=lambda _err: progress("inference", 22.0, "DirectML GPU reset on encoder — retrying on CPU…"),
+        triplane_batch, used_provider = _encode_triplane_isolated(
+            triplane_path=triplane_path,
+            arr=arr,
+            preset=preset,
+            provider_override=options.provider_override,
+            progress=progress,
+            cancel_event=cancel_event,
         )
         triplane = triplane_batch[0]  # (3, 40, 64, 64)
 

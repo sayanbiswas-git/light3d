@@ -34,6 +34,7 @@ hiddenimports = [
     "backend.engines.sculpt_engine",
     "backend.engines.depth_engine",
     "backend.engines.triposr_engine",
+    "backend.engines.triplane_worker",
     "backend.engines.lux3d_engine",
     "scipy.spatial.transform._rotation_groups",
     "skimage.measure._marching_cubes_lewiner",

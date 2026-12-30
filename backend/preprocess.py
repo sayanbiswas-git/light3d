@@ -83,23 +83,42 @@ def _smart_border_cutout(rgba: np.ndarray, tolerance: float = 28.0) -> np.ndarra
 
     rgb = work[..., :3]
 
-    # Sample border ring pixels to estimate dominant background color(s)
-    border = np.concatenate(
+    # Sample both the outer edge and a 4% inset ring so thin rounded-corner/dark
+    # screenshot frames (like web card captures) don't hijack the background color.
+    outer_border = np.concatenate([rgb[0, :, :], rgb[-1, :, :], rgb[:, 0, :], rgb[:, -1, :]], axis=0)
+    outer_median = np.median(outer_border, axis=0)
+
+    margin_y = max(4, min(sh // 8, int(round(sh * 0.04))))
+    margin_x = max(4, min(sw // 8, int(round(sw * 0.04))))
+    inset_border = np.concatenate(
         [
-            rgb[0, :, :],
-            rgb[-1, :, :],
-            rgb[:, 0, :],
-            rgb[:, -1, :],
+            rgb[margin_y, margin_x : sw - margin_x, :],
+            rgb[sh - 1 - margin_y, margin_x : sw - margin_x, :],
+            rgb[margin_y : sh - margin_y, margin_x, :],
+            rgb[margin_y : sh - margin_y, sw - 1 - margin_x, :],
         ],
         axis=0,
     )
-    bg_median = np.median(border, axis=0)
+    inset_median = np.median(inset_border, axis=0)
+
+    # Check whether the outer edge is a thin contrasting frame around the real backdrop
+    frame_gap = float(np.linalg.norm(outer_median - inset_median))
+    inset_spread = float(np.percentile(np.linalg.norm(inset_border - inset_median, axis=1), 75))
+    has_screenshot_frame = frame_gap > 55.0 and inset_spread < 32.0
+
+    if has_screenshot_frame:
+        bg_median = inset_median
+        border = inset_border
+    else:
+        bg_median = outer_median
+        border = outer_border
+
     # Estimate natural border noise/gradient spread
     border_dist = np.linalg.norm(border - bg_median, axis=1)
     bg_std = float(np.percentile(border_dist, 80))
     adaptive_tol = max(tolerance, min(58.0, bg_std * 2.2 + 18.0))
 
-    # Color distance to median background AND slight local gradient tolerance for smooth vignetting
+    # Color distance to median background
     dist_global = np.linalg.norm(rgb - bg_median[None, None, :], axis=2)
 
     # Compute local gradient magnitude so strong object edges stop the flood fill
@@ -111,19 +130,42 @@ def _smart_border_cutout(rgba: np.ndarray, tolerance: float = 28.0) -> np.ndarra
 
     candidate_bg = (dist_global <= adaptive_tol) & (~edge_barrier)
 
-    # Flood fill strictly from image border so white interiors (e.g. robot body!) are preserved
     visited = np.zeros((sh, sw), dtype=bool)
     queue: deque[tuple[int, int]] = deque()
-    for x in range(sw):
-        for y in (0, sh - 1):
-            if dist_global[y, x] <= adaptive_tol * 1.35:
-                visited[y, x] = True
-                queue.append((y, x))
-    for y in range(1, sh - 1):
-        for x in (0, sw - 1):
-            if dist_global[y, x] <= adaptive_tol * 1.35:
-                visited[y, x] = True
-                queue.append((y, x))
+
+    if has_screenshot_frame:
+        # Mark thin outer frame band matching outer_median as background too
+        outer_dist = np.linalg.norm(rgb - outer_median[None, None, :], axis=2)
+        in_frame_band = np.zeros((sh, sw), dtype=bool)
+        in_frame_band[:margin_y, :] = True
+        in_frame_band[sh - margin_y :, :] = True
+        in_frame_band[:, :margin_x] = True
+        in_frame_band[:, sw - margin_x :] = True
+        visited |= in_frame_band & (outer_dist <= 45.0)
+
+        # Seed flood fill from inset ring where pixels match real studio background
+        for x in range(margin_x, sw - margin_x):
+            for y in (margin_y, sh - 1 - margin_y):
+                if not visited[y, x] and dist_global[y, x] <= adaptive_tol * 1.35:
+                    visited[y, x] = True
+                    queue.append((y, x))
+        for y in range(margin_y + 1, sh - 1 - margin_y):
+            for x in (margin_x, sw - 1 - margin_x):
+                if not visited[y, x] and dist_global[y, x] <= adaptive_tol * 1.35:
+                    visited[y, x] = True
+                    queue.append((y, x))
+    else:
+        # Flood fill strictly from image border so white interiors (e.g. robot body) are preserved
+        for x in range(sw):
+            for y in (0, sh - 1):
+                if dist_global[y, x] <= adaptive_tol * 1.35:
+                    visited[y, x] = True
+                    queue.append((y, x))
+        for y in range(1, sh - 1):
+            for x in (0, sw - 1):
+                if dist_global[y, x] <= adaptive_tol * 1.35:
+                    visited[y, x] = True
+                    queue.append((y, x))
 
     # Allow slight pixel-to-pixel drift during flood fill for softly shaded studio backdrops
     step_tol = max(11.0, adaptive_tol * 0.42)

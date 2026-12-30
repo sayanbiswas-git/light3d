@@ -145,3 +145,24 @@ def test_transparent_image_preserves_embedded_alpha():
     assert prep.method_used == "embedded_alpha"
     assert prep.rgba[0, 0, 3] == 0
     assert prep.rgba[64, 64, 3] == 255
+
+
+def test_smart_cutout_handles_dark_framed_screenshot():
+    # Simulate a dark-bordered web screenshot around an off-white studio background with a dark subject
+    arr = np.full((200, 260, 3), 238, dtype=np.uint8)
+    # Thin dark frame border (like rounded-corner UI card screenshot)
+    arr[:3, :] = 15
+    arr[-3:, :] = 15
+    arr[:, :3] = 15
+    arr[:, -3:] = 15
+    # Dark subject in center
+    arr[60:150, 70:190] = 48
+    # Small floating UI pill near top-right corner
+    arr[12:24, 210:240] = 160
+    im = Image.fromarray(arr, mode="RGB")
+    prep = preprocess_image(im, bg_mode="smart_cutout", output_size=128)
+    assert prep.rgba[0, 0, 3] == 0
+    # Background pixels around the subject must be transparent, not a white slab
+    assert prep.rgba[15, 64, 3] == 0
+    assert 0.15 < prep.foreground_ratio < 0.65
+

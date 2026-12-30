@@ -41,7 +41,31 @@ def _wait_for_server(url: str, timeout: float = 12.0) -> bool:
     return False
 
 
+class _NullStream:
+    """Safe no-op stream for windowed executables (PyInstaller console=False / pythonw.exe)."""
+
+    encoding = "utf-8"
+
+    def write(self, _data: str) -> int:
+        return 0
+
+    def flush(self) -> None:
+        pass
+
+    def isatty(self) -> bool:
+        return False
+
+
+def _ensure_stdio() -> None:
+    if sys.stdout is None:
+        sys.stdout = _NullStream()  # type: ignore[assignment]
+    if sys.stderr is None:
+        sys.stderr = _NullStream()  # type: ignore[assignment]
+
+
 def main() -> int:
+    _ensure_stdio()
+
     if len(sys.argv) >= 2 and sys.argv[1] == "--triplane-worker":
         sys.argv = [sys.argv[0], *sys.argv[2:]]
         from backend.engines.triplane_worker import main as worker_main
@@ -58,7 +82,15 @@ def main() -> int:
     port = args.port if args.port > 0 else _find_free_port(args.host)
     url = f"http://{args.host}:{port}"
 
-    config = uvicorn.Config(app, host=args.host, port=port, log_level="warning", access_log=False)
+    config = uvicorn.Config(
+        app,
+        host=args.host,
+        port=port,
+        log_level="warning",
+        access_log=False,
+        log_config=None,
+        use_colors=False,
+    )
     server = uvicorn.Server(config)
     server_thread = threading.Thread(target=server.run, daemon=True)
     server_thread.start()

@@ -1,10 +1,10 @@
-# Light3D — Windows 11 Setup Script (AMD Radeon RX 6500M / DirectML)
+# Light3D - Windows 11 Setup Script (AMD Radeon RX 6500M / DirectML)
 $ErrorActionPreference = "Stop"
 
 Write-Host "=== Light3D Setup (Windows 11 + DirectML) ===" -ForegroundColor Cyan
 
 if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
-    Write-Error "Python 3.10–3.12 is required. Install it from https://www.python.org/downloads/windows/ (check 'Add python.exe to PATH')."
+    Write-Error "Python 3.10-3.12 is required. Install it from https://www.python.org/downloads/windows/ (check 'Add python.exe to PATH')."
     exit 1
 }
 
